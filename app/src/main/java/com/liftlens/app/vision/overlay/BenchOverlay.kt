@@ -33,7 +33,7 @@ internal object BenchOverlay {
         fun isValidForearm(e: Point2D?, w: Point2D?): Boolean {
             if (e == null || w == null) return false
             if (w.y > e.y + 0.025f) return false
-            if (barY != null && abs(w.y - barY) > 0.08f) return false
+            if (barY != null && abs(w.y - barY) > 0.095f) return false
             return hypot(w.x - e.x, w.y - e.y) <= 0.32f
         }
 
@@ -79,7 +79,7 @@ internal object BenchOverlay {
             if (shinOk && ankle != null) styles.drawJointDot(canvas, ankle, 7.0f * styles.scale, styles.jointFillPaint)
         }
 
-        // 2. Highlighted forearms, elbows, wrists & level barbell span
+        // 2. Highlighted forearms, elbows, grip points & level barbell shaft span
         val lw = pose.leftWrist
         val rw = pose.rightWrist
         val le = pose.leftElbow
@@ -87,18 +87,52 @@ internal object BenchOverlay {
         val leftOk = isValidForearm(le, lw)
         val rightOk = isValidForearm(re, rw)
 
-        if (leftOk && rightOk && abs(lw!!.y - rw!!.y) <= 0.045f && abs(lw.x - rw.x) >= 0.12f) {
-            canvas.drawLine(lw.x * styles.width, lw.y * styles.height, rw.x * styles.width, rw.y * styles.height, styles.boneCasingPaint)
-            canvas.drawLine(lw.x * styles.width, lw.y * styles.height, rw.x * styles.width, rw.y * styles.height, styles.barSpanPaint)
+        // Shift anatomical radiocarpal wrists up onto the gripped steel barbell shaft so the horizontal
+        // barbell span passes directly through the bar reticle & trajectory on the shaft itself.
+        val aspectRatio = styles.width.toFloat() / styles.height.toFloat().coerceAtLeast(1f)
+        val gripShiftY = when {
+            leftOk && rightOk && barY != null -> {
+                val wristMidY = (lw!!.y + rw!!.y) * 0.5f
+                (wristMidY - barY).coerceIn(0f, 0.05f)
+            }
+            leftOk && barY != null -> (lw!!.y - barY).coerceIn(0f, 0.05f)
+            rightOk && barY != null -> (rw!!.y - barY).coerceIn(0f, 0.05f)
+            else -> {
+                val lens = listOfNotNull(
+                    if (leftOk) GeometryUtils.distanceNormY(le!!, lw!!, aspectRatio) else null,
+                    if (rightOk) GeometryUtils.distanceNormY(re!!, rw!!, aspectRatio) else null
+                )
+                if (lens.isNotEmpty()) (lens.average().toFloat() * 0.285f).coerceIn(0f, 0.045f) else 0f
+            }
         }
 
-        for ((el, wr) in listOf(le to lw, re to rw)) {
-            if (!isValidForearm(el, wr)) continue
+        fun gripPoint(el: Point2D?, wr: Point2D?): Point2D? {
+            if (el == null || wr == null) return wr
+            if (gripShiftY <= 0f) return wr
+            val dy = el.y - wr.y
+            val slopeX = if (dy > 0.02f) ((wr.x - el.x) / dy).coerceIn(-0.45f, 0.45f) else 0f
+            return Point2D(
+                x = (wr.x + slopeX * gripShiftY).coerceIn(0.01f, 0.99f),
+                y = (wr.y - gripShiftY).coerceAtLeast(0.01f),
+                confidence = wr.confidence
+            )
+        }
+
+        val lg = if (leftOk) gripPoint(le, lw) else null
+        val rg = if (rightOk) gripPoint(re, rw) else null
+
+        if (lg != null && rg != null && abs(lw!!.y - rw!!.y) <= 0.045f && abs(lw.x - rw.x) >= 0.12f) {
+            canvas.drawLine(lg.x * styles.width, lg.y * styles.height, rg.x * styles.width, rg.y * styles.height, styles.boneCasingPaint)
+            canvas.drawLine(lg.x * styles.width, lg.y * styles.height, rg.x * styles.width, rg.y * styles.height, styles.barSpanPaint)
+        }
+
+        for ((el, gr) in listOf(le to lg, re to rg)) {
+            if (el == null || gr == null) continue
             styles.highlightSegmentPaint.color = Color.rgb(34, 211, 238)
-            canvas.drawLine(el!!.x * styles.width, el.y * styles.height, wr!!.x * styles.width, wr.y * styles.height, styles.boneCasingPaint)
-            canvas.drawLine(el.x * styles.width, el.y * styles.height, wr.x * styles.width, wr.y * styles.height, styles.highlightSegmentPaint)
+            canvas.drawLine(el.x * styles.width, el.y * styles.height, gr.x * styles.width, gr.y * styles.height, styles.boneCasingPaint)
+            canvas.drawLine(el.x * styles.width, el.y * styles.height, gr.x * styles.width, gr.y * styles.height, styles.highlightSegmentPaint)
             styles.drawJointDot(canvas, el, 10.0f * styles.scale, styles.elbowJointFillPaint)
-            styles.drawJointDot(canvas, wr, 8.0f * styles.scale, styles.jointFillPaint)
+            styles.drawJointDot(canvas, gr, 8.0f * styles.scale, styles.jointFillPaint)
         }
     }
 

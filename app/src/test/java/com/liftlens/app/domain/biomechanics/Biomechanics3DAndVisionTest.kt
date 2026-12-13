@@ -407,4 +407,143 @@ class Biomechanics3DAndVisionTest {
         assertEquals(Verdict.INSUFFICIENT_DATA, res.reps[0].verdict)
         assertTrue(res.reps[0].occludedWarning)
     }
+
+    @Test
+    fun bench3DDepthBreathingAndCameraPanDoNotTriggerFalseFootOrHipFaultsWhileRealFaultsStillCatch() {
+        val width = 720
+        val height = 1280
+        val dtUs = 50_000L
+
+        fun runFrontBench(
+            depthBreathingMm: Float = 0f,
+            cameraPanNormX: Float = 0f,
+            realLeftFootShiftMm: Float = 0f,
+            realHipLiftMm: Float = 0f,
+            occludeAnklesWithWild2D: Boolean = false
+        ): com.liftlens.app.domain.model.SetAnalysisResult {
+            val frames = mutableListOf<RawFrameData>()
+            var idx = 0
+            val baseZ = 3500f
+            val fPx = height / (2.0 * tan(55.0 * PI / 360.0)).toFloat()
+
+            fun project2D(xMm: Float, yMm: Float, zMm: Float, panX: Float = 0f): Point2D {
+                val u = (fPx * (xMm / zMm) + width * 0.5f) / width + panX
+                val v = (fPx * (yMm / zMm) + height * 0.5f) / height
+                return Point2D(u.coerceIn(0.01f, 0.99f), v.coerceIn(0.01f, 0.99f), 0.95f)
+            }
+
+            fun addFrame(progress: Float, fracTime: Float) {
+                val zShift = depthBreathingMm * progress
+                val panX = cameraPanNormX * fracTime
+                val panMmX = panX * (width / fPx) * (baseZ + zShift)
+                val hipUp = realHipLiftMm * progress
+                val footShiftX = realLeftFootShiftMm * progress
+
+                fun pt3(baseX: Float, baseY: Float, zOff: Float = 0f, unc: Float = 80f): Point3D {
+                    val z = baseZ + zOff + zShift
+                    // Simulate radial camera-space pinhole scaling from monocular refZ breathing
+                    val scale = z / (baseZ + zOff)
+                    return Point3D(baseX * scale + panMmX, baseY * scale, z, unc)
+                }
+
+                // Supine lifter viewed from foot end: wrists move down/up vertically with bar
+                val wristY = -120f + 260f * progress
+                val elbowY = wristY + 250f
+                val sh3L = pt3(220f, 320f, 400f)
+                val sh3R = pt3(-220f, 320f, 400f)
+                val el3L = pt3(330f, elbowY, 320f)
+                val el3R = pt3(-330f, elbowY, 320f)
+                val wr3L = pt3(340f, wristY, 320f)
+                val wr3R = pt3(-340f, wristY, 320f)
+                val hp3L = pt3(120f, 360f - hipUp, 0f)
+                val hp3R = pt3(-120f, 360f - hipUp, 0f)
+                val kn3L = pt3(300f, 650f, -200f)
+                val kn3R = pt3(-300f, 650f, -200f)
+                val ankUnc = if (occludeAnklesWithWild2D) 360f else 85f
+                val an3L = pt3(260f + footShiftX, 920f, 0f, ankUnc)
+                val an3R = pt3(-260f, 920f, 0f, ankUnc)
+
+                val p2AnkL = if (occludeAnklesWithWild2D) {
+                    Point2D((0.60f + 0.25f * progress).coerceIn(0.05f, 0.95f), 0.78f - 0.15f * progress, 0.2f)
+                } else project2D(an3L.xMm, an3L.yMm, an3L.zMm)
+
+                val pose2d = PoseLandmarks(
+                    leftShoulder = project2D(sh3L.xMm, sh3L.yMm, sh3L.zMm),
+                    rightShoulder = project2D(sh3R.xMm, sh3R.yMm, sh3R.zMm),
+                    leftElbow = project2D(el3L.xMm, el3L.yMm, el3L.zMm),
+                    rightElbow = project2D(el3R.xMm, el3R.yMm, el3R.zMm),
+                    leftWrist = project2D(wr3L.xMm, wr3L.yMm, wr3L.zMm),
+                    rightWrist = project2D(wr3R.xMm, wr3R.yMm, wr3R.zMm),
+                    leftHip = project2D(hp3L.xMm, hp3L.yMm, hp3L.zMm),
+                    rightHip = project2D(hp3R.xMm, hp3R.yMm, hp3R.zMm),
+                    leftKnee = project2D(kn3L.xMm, kn3L.yMm, kn3L.zMm),
+                    rightKnee = project2D(kn3R.xMm, kn3R.yMm, kn3R.zMm),
+                    leftAnkle = p2AnkL,
+                    rightAnkle = project2D(an3R.xMm, an3R.yMm, an3R.zMm)
+                )
+                val pose3d = PoseLandmarks3D(
+                    leftShoulder = sh3L, rightShoulder = sh3R,
+                    leftElbow = el3L, rightElbow = el3R,
+                    leftWrist = wr3L, rightWrist = wr3R,
+                    leftHip = hp3L, rightHip = hp3R,
+                    leftKnee = kn3L, rightKnee = kn3R,
+                    leftAnkle = an3L, rightAnkle = an3R
+                )
+                frames += RawFrameData(timestampUs = idx++ * dtUs, pose = pose2d, pose3d = pose3d)
+            }
+
+            val total = 10 + 18 + 14 + 18 + 12
+            var step = 0
+            repeat(10) { addFrame(0f, step++ / total.toFloat()) }
+            for (k in 1..18) addFrame(k / 18f, step++ / total.toFloat())
+            repeat(14) { addFrame(1f, step++ / total.toFloat()) } // 0.70s clear IPF chest pause
+            for (k in 1..18) addFrame(1f - k / 18f, step++ / total.toFloat())
+            repeat(12) { addFrame(0f, step++ / total.toFloat()) }
+
+            return PowerliftingAnalyzer.analyze(
+                rawFrames = frames,
+                videoWidth = width,
+                videoHeight = height,
+                config = AnalysisConfig(selectedLift = LiftType.BENCH, language = AppLanguage.EN, strictIpfJudgeMode = true)
+            )
+        }
+
+        // 1. Clean rep with massive 220 mm monocular Z-breathing + handheld camera pan:
+        //    must pass cleanly with ZERO foot movement / hip lift false positives,
+        //    and barPoint must sit above the wrist midpoint on the gripped barbell shaft!
+        val breathingRes = runFrontBench(depthBreathingMm = 220f, cameraPanNormX = 0.025f)
+        assertEquals(1, breathingRes.reps.size)
+        val cleanRep = breathingRes.reps[0]
+        assertTrue("220mm Z-breathing + pan must not report foot movement: ${cleanRep.issues}",
+            cleanRep.issues.none { it.contains("Foot", ignoreCase = true) })
+        assertTrue("220mm Z-breathing + pan must not report hip lift: ${cleanRep.issues}",
+            cleanRep.issues.none { it.contains("Hips", ignoreCase = true) })
+        val midFrame = breathingRes.frames[cleanRep.turnaroundFrameIdx]
+        val lwY = requireNotNull(midFrame.pose?.leftWrist?.y)
+        val rwY = requireNotNull(midFrame.pose?.rightWrist?.y)
+        val barY = requireNotNull(midFrame.barPoint?.y)
+        val wristMidY = (lwY + rwY) * 0.5f
+        assertTrue("Bar anchor ($barY) should be shifted upward onto the barbell shaft above wrists ($wristMidY)",
+            wristMidY - barY in 0.010f..0.045f)
+
+        // 2. Genuine 12 cm foot slide must still be detected accurately
+        val footSlideRes = runFrontBench(realLeftFootShiftMm = 120f)
+        assertEquals(1, footSlideRes.reps.size)
+        assertTrue("Genuine 12cm foot slide must be flagged: ${footSlideRes.reps[0].issues}",
+            footSlideRes.reps[0].issues.any { it.contains("Foot", ignoreCase = true) })
+
+        // 3. Genuine 10 cm hip lift must be caught WITHOUT falsely blaming stationary feet
+        val hipLiftRes = runFrontBench(realHipLiftMm = 100f)
+        assertEquals(1, hipLiftRes.reps.size)
+        assertTrue("Genuine 10cm hip lift must be flagged: ${hipLiftRes.reps[0].issues}",
+            hipLiftRes.reps[0].issues.any { it.contains("Hips", ignoreCase = true) })
+        assertTrue("Hip lift on stationary feet must NOT falsely blame feet: ${hipLiftRes.reps[0].issues}",
+            hipLiftRes.reps[0].issues.none { it.contains("Foot", ignoreCase = true) })
+
+        // 4. Occluded 3D ankles must NOT fall back to wild 2D ankle hallucinations
+        val occludedRes = runFrontBench(occludeAnklesWithWild2D = true)
+        assertEquals(1, occludedRes.reps.size)
+        assertTrue("Occluded 3D ankles must not trigger 2D fallback foot warning: ${occludedRes.reps[0].issues}",
+            occludedRes.reps[0].issues.none { it.contains("Foot", ignoreCase = true) })
+    }
 }

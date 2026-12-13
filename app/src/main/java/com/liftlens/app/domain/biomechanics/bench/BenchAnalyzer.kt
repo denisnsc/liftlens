@@ -195,11 +195,45 @@ object BenchAnalyzer {
         return source[source.size / 2]
     }
 
+    /**
+     * Anatomical ratio from radiocarpal wrist joint upward to center of a gripped 29 mm barbell shaft
+     * (~7.0 cm / ~24.5 cm forearm length). Used as a single clip-median constant so bar velocity,
+     * ROM, and trajectory smoothness stay identical while the overlay sits directly on the bar shaft.
+     */
+    private const val GRIP_TO_FOREARM_RATIO = 0.285f
+
+    /**
+     * Estimates a clip-stable upward vertical offset (in normalized image Y) from the anatomical
+     * wrist joint center to the center of the gripped barbell shaft.
+     */
+    fun estimateGripOffsetNormY(
+        poses: List<PoseLandmarks?>,
+        aspectRatio: Float
+    ): Float {
+        val forearmLens = mutableListOf<Float>()
+        for (p in poses) {
+            if (p == null) continue
+            for ((el, wr) in listOf(p.leftElbow to p.leftWrist, p.rightElbow to p.rightWrist)) {
+                if (el == null || wr == null) continue
+                if (wr.y >= el.y - 0.015f) continue
+                val len = GeometryUtils.distanceNormY(el, wr, aspectRatio)
+                if (len in 0.03f..0.28f) {
+                    forearmLens += len
+                }
+            }
+        }
+        if (forearmLens.size < 3) return 0f
+        forearmLens.sort()
+        val medForearm = forearmLens[forearmLens.size / 2]
+        return (medForearm * GRIP_TO_FOREARM_RATIO).coerceIn(0.008f, 0.045f)
+    }
+
     fun deriveBarAnchor(
         pose: PoseLandmarks,
         side: BodySide,
         isFrontOrOblique: Boolean,
-        stableBenchCenterX: Float? = null
+        stableBenchCenterX: Float? = null,
+        gripOffsetNormY: Float = 0f
     ): Point2D? {
         fun validWrist(w: Point2D?, elbow: Point2D?): Point2D? {
             if (w == null) return null
@@ -210,7 +244,7 @@ object BenchAnalyzer {
             return w
         }
 
-        if (isFrontOrOblique) {
+        val rawAnchor = if (isFrontOrOblique) {
             val lw = validWrist(pose.leftWrist, pose.leftElbow)
             val rw = validWrist(pose.rightWrist, pose.rightElbow)
             val ls = pose.leftShoulder
@@ -220,7 +254,7 @@ object BenchAnalyzer {
             } else null
             val anchorX = stableBenchCenterX ?: centerX
 
-            return when {
+            when {
                 lw != null && rw != null && abs(lw.x - rw.x) >= 0.10f -> {
                     val barY = if (abs(lw.y - rw.y) > 0.06f) min(lw.y, rw.y) else (lw.y + rw.y) * 0.5f
                     val barX = if (abs(lw.y - rw.y) > 0.06f) (anchorX ?: ((lw.x + rw.x) * 0.5f)) else (lw.x + rw.x) * 0.5f
@@ -233,11 +267,15 @@ object BenchAnalyzer {
                 rw != null -> Point2D(anchorX ?: rw.x, rw.y, rw.confidence * 0.85f)
                 else -> null
             }
+        } else {
+            validWrist(pose.wrist(side), pose.elbow(side))
+                ?: validWrist(pose.leftWrist, pose.leftElbow)
+                ?: validWrist(pose.rightWrist, pose.rightElbow)
         }
 
-        return validWrist(pose.wrist(side), pose.elbow(side))
-            ?: validWrist(pose.leftWrist, pose.leftElbow)
-            ?: validWrist(pose.rightWrist, pose.rightElbow)
+        return rawAnchor?.let { pt ->
+            if (gripOffsetNormY > 0f) pt.copy(y = (pt.y - gripOffsetNormY).coerceAtLeast(0.01f)) else pt
+        }
     }
 
     /** Rejects sit-ups, dismounts, and sub-second rerack bumps on the bench. */
@@ -429,25 +467,87 @@ object BenchAnalyzer {
             }
         }
 
-        // IPF Hip / glute contact on bench check (prefer true 3D metric vertical lift when available)
-        val repHip3DYmm = mutableListOf<Float>()
-        for (i in seg.startIdx..seg.endIdx) {
-            val p3 = poses3d.getOrNull(i) ?: continue
-            val h3 = Geometry3DUtils.pickReliable(p3.leftHip, p3.rightHip) ?: continue
-            repHip3DYmm += h3.yMm
+        // Consistent 3D reference selector (prevents midpoint<->single-side jumps when one side drops out)
+        fun buildConsistentRef3D(
+            startI: Int,
+            endI: Int,
+            leftSel: (PoseLandmarks3D) -> Point3D?,
+            rightSel: (PoseLandmarks3D) -> Point3D?
+        ): (PoseLandmarks3D) -> Point3D? {
+            var bothCount = 0
+            var leftCount = 0
+            var rightCount = 0
+            for (i in startI..endI) {
+                val p3 = poses3d.getOrNull(i) ?: continue
+                val lOk = leftSel(p3)?.isReliable() == true
+                val rOk = rightSel(p3)?.isReliable() == true
+                if (lOk && rOk) bothCount++
+                if (lOk) leftCount++
+                if (rOk) rightCount++
+            }
+            return when {
+                bothCount >= 6 -> { p3 ->
+                    val l = leftSel(p3)?.takeIf { it.isReliable() }
+                    val r = rightSel(p3)?.takeIf { it.isReliable() }
+                    if (l != null && r != null) Geometry3DUtils.midpoint(l, r) else null
+                }
+                leftCount >= rightCount -> { p3 -> leftSel(p3)?.takeIf { it.isReliable() } }
+                else -> { p3 -> rightSel(p3)?.takeIf { it.isReliable() } }
+            }
         }
-        if (repHip3DYmm.size >= 6) {
-            val baseEnd = min(repHip3DYmm.size - 1, 3)
-            val startHips = repHip3DYmm.subList(0, baseEnd + 1).sorted()
-            val baseHipMm = startHips[startHips.size / 2]
-            val sortedHips = repHip3DYmm.sorted()
-            val peakHighHipMm = sortedHips[(sortedHips.size * 0.10f).toInt().coerceIn(0, sortedHips.lastIndex)]
-            val hipLiftCm = ((baseHipMm - peakHighHipMm) / 10f).coerceAtLeast(0f)
-            if (hipLiftCm >= 6.5f) {
-                verdict = if (strictIpf) Verdict.NO_LIFT else if (verdict == Verdict.GOOD_LIFT) Verdict.BORDERLINE else verdict
-                issues += texts.get("fb_bench_hips_lifted", BiomechanicsCommon.fmt1(hipLiftCm))
-            } else if (hipLiftCm <= 3.5f) {
-                highlights += texts.get("fb_bench_hips_planted")
+
+        // Convert camera-space 3D point to pinhole ray (x/z, y/z) so multiplying by a clip-median
+        // depth `baseZ` yields true metric mm in the image plane without monocular global-Z breathing.
+        fun rayXY(pt: Point3D): Pair<Float, Float> =
+            if (pt.zMm > 100f) (pt.xMm / pt.zMm) to (pt.yMm / pt.zMm) else pt.xMm to pt.yMm
+
+        // IPF Hip / glute contact on bench check:
+        // Uses depth-pinned metric Y `(hip.yMm / hip.zMm) * baseHipZ` when 3D poses exist so
+        // monocular global-Z breathing never triggers fake hip lifts, cross-checked against
+        // ankle-relative vertical lift to reject handheld camera vertical tilt.
+        if (hasAny3DInRep) {
+            val hipRefSel = buildConsistentRef3D(seg.startIdx, seg.endIdx, { it.leftHip }, { it.rightHip })
+            val ankleRefSel = buildConsistentRef3D(seg.startIdx, seg.endIdx, { it.leftAnkle }, { it.rightAnkle })
+
+            val hipRawRaysY = mutableListOf<Float>()
+            val hipRelRaysY = mutableListOf<Float>()
+            val hipDepthsMm = mutableListOf<Float>()
+            for (i in seg.startIdx..seg.endIdx) {
+                val p3 = poses3d.getOrNull(i) ?: continue
+                val h3 = hipRefSel(p3) ?: continue
+                val (_, hyRay) = rayXY(h3)
+                hipRawRaysY += hyRay
+                if (h3.zMm > 100f) hipDepthsMm += h3.zMm
+                val a3 = ankleRefSel(p3)
+                if (a3 != null && (h3.zMm > 100f) == (a3.zMm > 100f)) {
+                    val (_, ayRay) = rayXY(a3)
+                    hipRelRaysY += (hyRay - ayRay)
+                }
+            }
+            if (hipRawRaysY.size >= 6) {
+                val scaleMm = if (hipDepthsMm.size >= 3) {
+                    hipDepthsMm.sort()
+                    hipDepthsMm[hipDepthsMm.size / 2]
+                } else 1f
+                fun liftCmFromRays(rays: List<Float>): Float {
+                    val baseEnd = min(rays.size - 1, 3)
+                    val startVals = rays.subList(0, baseEnd + 1).sorted()
+                    val baseY = startVals[startVals.size / 2]
+                    val sorted = rays.sorted()
+                    val peakHighY = sorted[(sorted.size * 0.10f).toInt().coerceIn(0, sorted.lastIndex)]
+                    return ((baseY - peakHighY) * scaleMm / 10f).coerceAtLeast(0f)
+                }
+                val rawLiftCm = liftCmFromRays(hipRawRaysY)
+                val hipLiftCm = if (hipRelRaysY.size >= 6) {
+                    min(rawLiftCm, liftCmFromRays(hipRelRaysY))
+                } else rawLiftCm
+
+                if (hipLiftCm >= 6.5f) {
+                    verdict = if (strictIpf) Verdict.NO_LIFT else if (verdict == Verdict.GOOD_LIFT) Verdict.BORDERLINE else verdict
+                    issues += texts.get("fb_bench_hips_lifted", BiomechanicsCommon.fmt1(hipLiftCm))
+                } else if (hipLiftCm <= 3.5f) {
+                    highlights += texts.get("fb_bench_hips_planted")
+                }
             }
         } else {
             val repHipYs = mutableListOf<Float>()
@@ -476,51 +576,96 @@ object BenchAnalyzer {
             }
         }
 
-        // IPF Foot placement stability check (prefer 3D metric shift when reliable ankles exist)
-        fun measureFootShift3DCm(selector: (PoseLandmarks3D) -> Point3D?): Float? {
-            val pts = mutableListOf<Point3D>()
-            val endCheck = (seg.endIdx - 2).coerceAtLeast(seg.startIdx)
-            for (i in seg.startIdx..endCheck) {
-                val pt = poses3d.getOrNull(i)?.let(selector)?.takeIf { it.isReliable() } ?: continue
-                pts += pt
-            }
-            if (pts.size < 6) return null
-            val basePts = pts.take(4)
-            val bx = basePts.map { it.xMm }.sorted()[basePts.size / 2]
-            val by = basePts.map { it.yMm }.sorted()[basePts.size / 2]
-            val bz = basePts.map { it.zMm }.sorted()[basePts.size / 2]
-            val basePt = Point3D(bx, by, bz)
-            val distsCm = pts.map { Geometry3DUtils.distanceCm(it, basePt) }.sorted()
-            return distsCm[(distsCm.size * 0.90f).toInt().coerceIn(0, distsCm.lastIndex)]
-        }
+        // IPF Foot placement stability check:
+        // In 3D mode, pin each reliable ankle's camera ray `(x/z, y/z)` to its clip-median metric depth
+        // `baseZ` to eliminate monocular global-Z breathing (which otherwise invents 10-20 cm of fake
+        // foot motion when arms move). Taking `min(rawPinned, hipRelativePinned)` eliminates handheld
+        // camera pan while preventing a real hip lift from falsely blaming stationary feet.
+        // Never fall back to un-gated 2D ankles when 3D poses exist and mark the ankles occluded.
+        val endCheck = (seg.endIdx - 2).coerceAtLeast(seg.startIdx)
+        if (hasAny3DInRep) {
+            val hipRefSel = buildConsistentRef3D(seg.startIdx, endCheck, { it.leftHip }, { it.rightHip })
 
-        val footShifts3DCm = listOfNotNull(
-            measureFootShift3DCm { it.leftAnkle },
-            measureFootShift3DCm { it.rightAnkle }
-        )
-        if (footShifts3DCm.isNotEmpty()) {
-            val maxFootShiftCm = footShifts3DCm.max()
-            if (maxFootShiftCm >= 7.5f) {
-                if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-                issues += texts.get("fb_bench_foot_movement", BiomechanicsCommon.fmt1(maxFootShiftCm))
-            } else if (maxFootShiftCm <= 3.5f) {
-                highlights += texts.get("fb_bench_stable_feet")
+            fun measureFootShift3DCm(selector: (PoseLandmarks3D) -> Point3D?): Float? {
+                val rawRays = mutableListOf<Pair<Float, Float>>()
+                val relRays = mutableListOf<Pair<Float, Float>>()
+                val depthsMm = mutableListOf<Float>()
+                for (i in seg.startIdx..endCheck) {
+                    val p3 = poses3d.getOrNull(i) ?: continue
+                    val pt = selector(p3)?.takeIf { it.isReliable() } ?: continue
+                    val (ax, ay) = rayXY(pt)
+                    rawRays += ax to ay
+                    if (pt.zMm > 100f) depthsMm += pt.zMm
+                    val h3 = hipRefSel(p3)
+                    if (h3 != null && (pt.zMm > 100f) == (h3.zMm > 100f)) {
+                        val (hx, hy) = rayXY(h3)
+                        relRays += (ax - hx) to (ay - hy)
+                    }
+                }
+                if (rawRays.size < 6) return null
+                val scaleMm = if (depthsMm.size >= 3) {
+                    depthsMm.sort()
+                    depthsMm[depthsMm.size / 2]
+                } else 1f
+
+                fun p90DistCm(rays: List<Pair<Float, Float>>): Float {
+                    val basePts = rays.take(4)
+                    val bx = basePts.map { it.first }.sorted()[basePts.size / 2]
+                    val by = basePts.map { it.second }.sorted()[basePts.size / 2]
+                    val distsCm = rays.map { (x, y) ->
+                        kotlin.math.hypot((x - bx).toDouble(), (y - by).toDouble()).toFloat() * scaleMm / 10f
+                    }.sorted()
+                    return distsCm[(distsCm.size * 0.90f).toInt().coerceIn(0, distsCm.lastIndex)]
+                }
+
+                val rawCm = p90DistCm(rawRays)
+                return if (relRays.size >= 6) min(rawCm, p90DistCm(relRays)) else rawCm
+            }
+
+            val footShifts3DCm = listOfNotNull(
+                measureFootShift3DCm { it.leftAnkle },
+                measureFootShift3DCm { it.rightAnkle }
+            )
+            if (footShifts3DCm.isNotEmpty()) {
+                val maxFootShiftCm = footShifts3DCm.max()
+                if (maxFootShiftCm >= 7.5f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += texts.get("fb_bench_foot_movement", BiomechanicsCommon.fmt1(maxFootShiftCm))
+                } else if (maxFootShiftCm <= 3.5f) {
+                    highlights += texts.get("fb_bench_stable_feet")
+                }
             }
         } else {
+            fun consistentHip2D(p: PoseLandmarks?): Point2D? {
+                if (p == null) return null
+                return if (p.leftHip != null && p.rightHip != null) {
+                    Point2D((p.leftHip.x + p.rightHip.x) * 0.5f, (p.leftHip.y + p.rightHip.y) * 0.5f, 1f)
+                } else null
+            }
+
             fun measureFootShiftNormY(selector: (PoseLandmarks) -> Point2D?): Float? {
-                val pts = mutableListOf<Point2D>()
-                val endCheck = (seg.endIdx - 2).coerceAtLeast(seg.startIdx)
+                val rawPts = mutableListOf<Point2D>()
+                val relPts = mutableListOf<Point2D>()
                 for (i in seg.startIdx..endCheck) {
-                    val pt = poses[i]?.let(selector) ?: continue
-                    pts += pt
+                    val p = poses[i] ?: continue
+                    val pt = selector(p) ?: continue
+                    rawPts += pt
+                    val hp = consistentHip2D(p)
+                    if (hp != null) {
+                        relPts += Point2D(pt.x - hp.x, pt.y - hp.y, 1f)
+                    }
                 }
-                if (pts.size < 6) return null
-                val bx = pts.take(4).map { it.x }.sorted()[min(3, pts.size - 1) / 2]
-                val by = pts.take(4).map { it.y }.sorted()[min(3, pts.size - 1) / 2]
-                val dists = pts.map {
-                    GeometryUtils.distanceNormY(it, Point2D(bx, by, 1f), aspectRatio)
-                }.sorted()
-                return dists[(dists.size * 0.90f).toInt().coerceIn(0, dists.lastIndex)]
+                if (rawPts.size < 6) return null
+                fun p90Norm(pts: List<Point2D>): Float {
+                    val bx = pts.take(4).map { it.x }.sorted()[min(3, pts.size - 1) / 2]
+                    val by = pts.take(4).map { it.y }.sorted()[min(3, pts.size - 1) / 2]
+                    val dists = pts.map {
+                        GeometryUtils.distanceNormY(it, Point2D(bx, by, 1f), aspectRatio)
+                    }.sorted()
+                    return dists[(dists.size * 0.90f).toInt().coerceIn(0, dists.lastIndex)]
+                }
+                val rawShift = p90Norm(rawPts)
+                return if (relPts.size >= 6) min(rawShift, p90Norm(relPts)) else rawShift
             }
 
             val footNormShifts = listOfNotNull(

@@ -130,6 +130,9 @@ object PowerliftingAnalyzer {
         val stableBenchCenterX = if (detectedLift == LiftType.BENCH && isFrontOrOblique) {
             BenchAnalyzer.estimateStableCenterX(effectiveSubjectPoses)
         } else null
+        val benchGripOffsetNormY = if (detectedLift == LiftType.BENCH) {
+            BenchAnalyzer.estimateGripOffsetNormY(effectiveSubjectPoses, aspectRatio)
+        } else 0f
 
         // Dedicated barbell plate detector (RF-DETR) overrides occluded pose wrists on side views.
         // Gate detections against the lifter's pose so stationary background rack plates and
@@ -157,7 +160,7 @@ object PowerliftingAnalyzer {
             val pose = effectiveSubjectPoses[i]
             val plate = rawFrame.refinedBarPoint
             if (pose != null && plate != null && rawFrame.barConfidence >= 0.45f) {
-                val poseAnchor = deriveBarAnchor(pose, detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
+                val poseAnchor = deriveBarAnchor(pose, detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX, benchGripOffsetNormY)
                 if (isPlateNearLifter(plate, pose, poseAnchor)) plate else null
             } else null
         }
@@ -176,7 +179,7 @@ object PowerliftingAnalyzer {
                 // are cleanly interpolated by SignalSmoothing instead of teleporting to wrists.
                 gatedPlatePoints[i]
             } else {
-                val poseAnchor = deriveBarAnchor(effectiveSubjectPoses[i], detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
+                val poseAnchor = deriveBarAnchor(effectiveSubjectPoses[i], detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX, benchGripOffsetNormY)
                 val refined = if (effectiveSubjectPoses[i] != null) rawFrames[i].refinedBarPoint else null
                 if (refined != null && poseAnchor != null && cameraView == CameraView.PROFILE) {
                     val dist = GeometryUtils.distanceNormY(refined, poseAnchor, aspectRatio)
@@ -394,12 +397,13 @@ object PowerliftingAnalyzer {
         liftType: LiftType,
         side: BodySide,
         isFrontOrOblique: Boolean = false,
-        stableBenchCenterX: Float? = null
+        stableBenchCenterX: Float? = null,
+        gripOffsetNormY: Float = 0f
     ): Point2D? {
         if (pose == null) return null
         return when (liftType) {
             LiftType.SQUAT, LiftType.AUTO -> SquatAnalyzer.deriveBarAnchor(pose, side, isFrontOrOblique)
-            LiftType.BENCH -> BenchAnalyzer.deriveBarAnchor(pose, side, isFrontOrOblique, stableBenchCenterX)
+            LiftType.BENCH -> BenchAnalyzer.deriveBarAnchor(pose, side, isFrontOrOblique, stableBenchCenterX, gripOffsetNormY)
             LiftType.DEADLIFT -> DeadliftAnalyzer.deriveBarAnchor(pose, side, isFrontOrOblique)
         }
     }

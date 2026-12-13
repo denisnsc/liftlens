@@ -695,7 +695,7 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                             return False
                         if w_pt[1] > e[1] + 0.025:
                             return False
-                        if bar_y is not None and abs(w_pt[1] - bar_y) > 0.08:
+                        if bar_y is not None and abs(w_pt[1] - bar_y) > 0.095:
                             return False
                         return math.hypot(w_pt[0] - e[0], w_pt[1] - e[1]) <= 0.32
 
@@ -732,18 +732,43 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                             if s_ok and a_pt:
                                 jdot(a_pt, max(4, int(7.0 * sc)), (34, 211, 238, 245))
 
-                        # Highlighted forearms, elbows, wrists & level barbell span
+                        # Highlighted forearms, elbows, grip points & level barbell shaft span
                         lw, rw = pose.get("leftWrist"), pose.get("rightWrist")
                         le, re = pose.get("leftElbow"), pose.get("rightElbow")
                         l_ok, r_ok = valid_forearm(le, lw), valid_forearm(re, rw)
-                        if l_ok and r_ok and abs(lw[1] - rw[1]) <= 0.045 and abs(lw[0] - rw[0]) >= 0.12:
-                            bone(lw, rw, (224, 242, 254, 195), max(3, int(4.5 * sc)))
-                        for el, wr in [(le, lw), (re, rw)]:
-                            if not valid_forearm(el, wr):
+
+                        if l_ok and r_ok and bar_y is not None:
+                            grip_shift_y = max(0.0, min(0.05, (lw[1] + rw[1]) * 0.5 - bar_y))
+                        elif l_ok and bar_y is not None:
+                            grip_shift_y = max(0.0, min(0.05, lw[1] - bar_y))
+                        elif r_ok and bar_y is not None:
+                            grip_shift_y = max(0.0, min(0.05, rw[1] - bar_y))
+                        else:
+                            f_lens = []
+                            if l_ok:
+                                f_lens.append(math.hypot((lw[0] - le[0]) * aspect, lw[1] - le[1]))
+                            if r_ok:
+                                f_lens.append(math.hypot((rw[0] - re[0]) * aspect, rw[1] - re[1]))
+                            grip_shift_y = max(0.0, min(0.045, (sum(f_lens) / len(f_lens)) * 0.285)) if f_lens else 0.0
+
+                        def grip_pt(el, wr):
+                            if el is None or wr is None or grip_shift_y <= 0.0:
+                                return wr
+                            dy_el = el[1] - wr[1]
+                            slope_x = max(-0.45, min(0.45, (wr[0] - el[0]) / dy_el)) if dy_el > 0.02 else 0.0
+                            return [max(0.01, min(0.99, wr[0] + slope_x * grip_shift_y)), max(0.01, wr[1] - grip_shift_y)]
+
+                        lg = grip_pt(le, lw) if l_ok else None
+                        rg = grip_pt(re, rw) if r_ok else None
+
+                        if lg and rg and abs(lw[1] - rw[1]) <= 0.045 and abs(lw[0] - rw[0]) >= 0.12:
+                            bone(lg, rg, (224, 242, 254, 195), max(3, int(4.5 * sc)))
+                        for el, wr, gr in [(le, lw, lg), (re, rw, rg)]:
+                            if el is None or wr is None or gr is None:
                                 continue
-                            bone(el, wr, (34, 211, 238, 250), max(4, int(8.5 * sc)))
+                            bone(el, gr, (34, 211, 238, 250), max(4, int(8.5 * sc)))
                             jdot(el, max(6, int(10.0 * sc)), (250, 204, 21, 250))
-                            jdot(wr, max(5, int(8.0 * sc)), (34, 211, 238, 250))
+                            jdot(gr, max(5, int(8.0 * sc)), (34, 211, 238, 250))
                             dx = (wr[0] - el[0]) * aspect
                             dy = el[1] - wr[1]
                             if dy > 1e-4:
