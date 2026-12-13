@@ -103,12 +103,21 @@ object SquatAnalyzer {
             if (k2 != null && k2 < minBottomKneeDeg) minBottomKneeDeg = k2
             if (d2 != null && d2 < minBottomDepthDeg) minBottomDepthDeg = d2
         }
-        // Only reject when bottom landmarks ARE directly observed AND prove the lifter stood upright
-        if (bottomObserved >= 2 &&
-            minBottomDepthDeg.isFinite() && minBottomDepthDeg > 55f &&
-            (!minBottomKneeDeg.isFinite() || minBottomKneeDeg > 145f)
-        ) {
-            return false
+        // Only reject when bottom landmarks ARE directly observed AND prove the lifter stood upright.
+        // In native 3D mode (viewpoint-invariant), a post-set rerack dip onto J-cups stays > 45°
+        // above horizontal even if one leg steps forward (bending one knee to ~120°), whereas in
+        // legacy 2D oblique views foreshortening needs the wider 55°/145° guard.
+        if (bottomObserved >= 2 && minBottomDepthDeg.isFinite()) {
+            val isStanding3D = poses3d.isNotEmpty() && (
+                minBottomDepthDeg > 45f ||
+                    (minBottomDepthDeg > 35f && (!minBottomKneeDeg.isFinite() || minBottomKneeDeg > 135f))
+                )
+            val isStanding2D = poses3d.isEmpty() &&
+                minBottomDepthDeg > 55f &&
+                (!minBottomKneeDeg.isFinite() || minBottomKneeDeg > 145f)
+            if (isStanding3D || isStanding2D) {
+                return false
+            }
         }
         return true
     }
@@ -166,13 +175,29 @@ object SquatAnalyzer {
         strictIpf: Boolean,
         texts: TextProvider,
         rawPoses3d: List<PoseLandmarks3D?> = emptyList(),
-        smoothedPoses3d: List<PoseLandmarks3D?> = emptyList()
+        smoothedPoses3d: List<PoseLandmarks3D?> = emptyList(),
+        barPoints: List<Point2D?> = emptyList()
     ): RepMetrics {
         val issues = mutableListOf<String>()
         val highlights = mutableListOf<String>()
 
         // 1. Collect bottom-window depth samples strictly within [seg.startIdx..seg.endIdx]
+        //    and physically near the bottom of the rep (within 22% of rep vertical ROM from
+        //    turnaround bar height) so when the true bottom is occluded behind a horizontal safety
+        //    rail, half-stood-up edge frames 0.3s later are NEVER misread as "high squat".
         val turnTs = timestampsUs[seg.turnaroundIdx]
+        val bottomBarY = barPoints.getOrNull(seg.turnaroundIdx)?.y
+        val topBarY = listOfNotNull(
+            barPoints.getOrNull(seg.startIdx)?.y,
+            barPoints.getOrNull(seg.endIdx)?.y
+        ).minOrNull()
+        val repVertRomNormY = if (bottomBarY != null && topBarY != null) {
+            (bottomBarY - topBarY).coerceAtLeast(0.03f)
+        } else null
+        val minBottomBarY = if (bottomBarY != null && repVertRomNormY != null) {
+            bottomBarY - repVertRomNormY * 0.22f
+        } else null
+
         val bottomDepthSamples3d = mutableListOf<Float>()
         val bottomIpfSurfaceSamplesCm = mutableListOf<Float>()
         val bottomDepthSamples2d = mutableListOf<DepthSample>()
@@ -181,6 +206,8 @@ object SquatAnalyzer {
 
         for (i in seg.startIdx..seg.endIdx) {
             if (abs(timestampsUs[i] - turnTs) > BOTTOM_WINDOW_HALF_US) continue
+            val frameBarY = barPoints.getOrNull(i)?.y
+            if (minBottomBarY != null && frameBarY != null && frameBarY < minBottomBarY) continue
             val p3 = rawPoses3d.getOrNull(i)
             if (p3 != null) {
                 totalBottom3dFrames++

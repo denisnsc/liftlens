@@ -341,7 +341,12 @@ object DeadliftAnalyzer {
             common.maxFwdCm
         }
 
-        if (pullMaxFwdCm > 7.5f) {
+        val fwdDriftCutoffCm = when (cameraView) {
+            CameraView.PROFILE -> 8.5f
+            CameraView.OBLIQUE_3Q -> 15.0f
+            CameraView.FRONT -> Float.POSITIVE_INFINITY
+        }
+        if (pullMaxFwdCm > fwdDriftCutoffCm) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
             issues += texts.get("fb_deadlift_bar_drift", BiomechanicsCommon.fmt1(pullMaxFwdCm))
         } else if (common.totalDriftCm in 0.1f..6.5f) {

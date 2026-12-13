@@ -116,10 +116,10 @@ class BarbellPlateDetector private constructor(
             val bwNorm = (bwLb / scale / srcW).coerceIn(0.01f, 1f)
             val bhNorm = (bhLb / scale / srcH).coerceIn(0.01f, 1f)
 
-            // Reject sudden teleports to stationary background rack plates when already tracking
+            // Reject sudden teleports to stationary background rack/floor plates or opposite-side plates
             if (prev != null && missedFrames < 8) {
                 val dist = hypot((cxNorm - prev.x).toDouble(), (cyNorm - prev.y).toDouble()).toFloat()
-                if (dist > 0.22f && score < 0.88f) continue
+                if (dist > 0.18f) continue
                 val rank = score - dist * 0.65f
                 if (rank > bestRank) {
                     bestRank = rank

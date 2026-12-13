@@ -332,20 +332,55 @@ object BenchAnalyzer {
         return true
     }
 
+    private fun coronalForearmDeviation2DDeg(
+        pose: PoseLandmarks?,
+        pose3d: PoseLandmarks3D?,
+        side: BodySide,
+        aspectRatio: Float
+    ): Float? {
+        if (pose == null) return null
+        fun sideTilt(s: BodySide): Float? {
+            if (pose3d != null) {
+                val e3 = pose3d.elbow(s)
+                val w3 = pose3d.wrist(s)
+                if (e3 == null || w3 == null || !e3.isReliable() || !w3.isReliable()) return null
+            }
+            val e2 = pose.elbow(s) ?: return null
+            val w2 = pose.wrist(s) ?: return null
+            if (w2.y > e2.y + 0.025f) return null
+            return GeometryUtils.angleFromVerticalUpDeg(e2, w2, aspectRatio)
+        }
+        val l = sideTilt(BodySide.LEFT)
+        val r = sideTilt(BodySide.RIGHT)
+        return when {
+            l != null && r != null -> (l + r) * 0.5f
+            side == BodySide.LEFT -> l ?: r
+            else -> r ?: l
+        }
+    }
+
     internal fun computeFrameAngles(
         pose: PoseLandmarks,
         side: BodySide,
         aspectRatio: Float,
-        pose3d: PoseLandmarks3D? = null
+        pose3d: PoseLandmarks3D? = null,
+        cameraView: CameraView = CameraView.PROFILE
     ): FrameAngles {
         if (pose3d != null) {
             val arm3d = reliableBenchArm3D(pose3d, side)
             val elbow3d = arm3d?.let { (s, e, w) -> Geometry3DUtils.benchElbowAngle3DDeg(s, e, w) }
-            val forearm3d = arm3d?.let { (_, e, w) -> Geometry3DUtils.angleFromVerticalUp3DDeg(e, w) }
+            // In FRONT (foot-end) view, downward camera pitch tilts camera-space [0, -1, 0] away
+            // from true gravity, inflating vertical forearms to 29-50 deg in 3D. Measure coronal
+            // forearm tilt in the 2D image plane instead (matching on-screen forearm callouts).
+            val forearmDev = if (cameraView == CameraView.FRONT) {
+                coronalForearmDeviation2DDeg(pose, pose3d, side, aspectRatio)
+            } else {
+                arm3d?.let { (_, e, w) -> Geometry3DUtils.angleFromVerticalUp3DDeg(e, w) }
+            }
             val knee3d = Geometry3DUtils.kneeAngle3DDeg(pose3d, side)
             // When 3D pose exists, respect calibrated occlusion gating: if wrists are hidden behind a
             // 20 kg plate (uncMm > 220 mm), return null rather than hallucinating fake 2D elbow angles.
-            return FrameAngles(elbow3d, forearm3d, knee3d)
+            return FrameAngles(elbow3d, forearmDev, knee3d)
         }
         val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
         val elbow = pose.elbow(side) ?: pose.leftElbow ?: pose.rightElbow
@@ -389,7 +424,8 @@ object BenchAnalyzer {
         common: RepCommonStats,
         strictIpf: Boolean,
         texts: TextProvider,
-        poses3d: List<PoseLandmarks3D?> = emptyList()
+        poses3d: List<PoseLandmarks3D?> = emptyList(),
+        rawPoses3d: List<PoseLandmarks3D?> = emptyList()
     ): RepMetrics {
         val issues = mutableListOf<String>()
         val highlights = mutableListOf<String>()
@@ -445,7 +481,20 @@ object BenchAnalyzer {
                         lockoutElbowDeg = elbowAng
                     }
                     if (i == seg.turnaroundIdx) {
-                        bottomForearmDev = Geometry3DUtils.angleFromVerticalUp3DDeg(e, w)
+                        bottomForearmDev = if (cameraView == CameraView.FRONT) {
+                            coronalForearmDeviation2DDeg(poses.getOrNull(i), p3, chosenArmSide, aspectRatio) ?: 0f
+                        } else {
+                            Geometry3DUtils.angleFromVerticalUp3DDeg(e, w)
+                        }
+                    }
+                }
+                // Check un-smoothed raw 3D pose at top lockout so radius-2 temporal smoothing does
+                // not flatten brief 1-frame touch-and-go lockouts between consecutive reps.
+                if (i in lockoutLo..lockoutHi && chosenArmSide != null) {
+                    val rawArm = rawPoses3d.getOrNull(i)?.let { reliableArmForSide3D(it, chosenArmSide) }
+                    if (rawArm != null) {
+                        val rawElbow = Geometry3DUtils.benchElbowAngle3DDeg(rawArm.first, rawArm.second, rawArm.third)
+                        if (rawElbow > lockoutElbowDeg) lockoutElbowDeg = rawElbow
                     }
                 }
                 continue

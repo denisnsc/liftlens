@@ -27,6 +27,16 @@ object LocalAnalysisCli {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        if (args.isNotEmpty() && args[0] == "--batch") {
+            require(args.size >= 3) { "Usage: LocalAnalysisCli --batch <traceDir> <summaryOut.json> [lift] [lang]" }
+            runBatch(
+                traceDir = File(args[1]),
+                summaryOut = File(args[2]),
+                lift = args.getOrNull(3)?.let { runCatching { LiftType.valueOf(it.uppercase()) }.getOrNull() } ?: LiftType.AUTO,
+                lang = AppLanguage.fromCode(args.getOrNull(4))
+            )
+            return
+        }
         require(args.size >= 2) { "Usage: LocalAnalysisCli <trace.json> <out.json> [lift] [lang]" }
         val inputFile = File(args[0])
         val outputFile = File(args[1])
@@ -128,6 +138,102 @@ object LocalAnalysisCli {
         outputFile.parentFile?.mkdirs()
         outputFile.writeText(sb.toString(), Charsets.UTF_8)
         println(result.reportText)
+    }
+
+    private fun runBatch(
+        traceDir: File,
+        summaryOut: File,
+        lift: LiftType,
+        lang: AppLanguage
+    ) {
+        val texts = JvmXmlTextProvider.forLanguage(lang)
+        val files = traceDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+        val sb = StringBuilder(files.size * 1024)
+        sb.append("[\n")
+        files.forEachIndexed { fIdx, file ->
+            val text = file.readText(Charsets.UTF_8)
+            val width = Regex(""""width"\s*:\s*(\d+)""").find(text)!!.groupValues[1].toInt()
+            val height = Regex(""""height"\s*:\s*(\d+)""").find(text)!!.groupValues[1].toInt()
+            val rawFrames = parseFrames(text)
+            val rawPlateCount = rawFrames.count { it.refinedBarPoint != null && it.barConfidence >= 0.45f }
+
+            val result = PowerliftingAnalyzer.analyze(
+                rawFrames = rawFrames,
+                videoWidth = width,
+                videoHeight = height,
+                config = AnalysisConfig(selectedLift = lift, language = lang, strictIpfJudgeMode = true),
+                texts = texts
+            )
+
+            var barValid = 0
+            var minBx = Float.POSITIVE_INFINITY
+            var maxBx = Float.NEGATIVE_INFINITY
+            var maxStepX = 0f
+            var prevBx: Float? = null
+            for (fr in result.frames) {
+                val bp = fr.barPoint
+                if (bp != null) {
+                    barValid++
+                    if (bp.x < minBx) minBx = bp.x
+                    if (bp.x > maxBx) maxBx = bp.x
+                    if (prevBx != null) {
+                        val dx = abs(bp.x - prevBx)
+                        if (dx > maxStepX) maxStepX = dx
+                    }
+                    prevBx = bp.x
+                }
+            }
+            val barSpanX = if (minBx.isFinite() && maxBx.isFinite()) maxBx - minBx else 0f
+
+            fun optFmt(v: Float?): String = v?.let { fmt(it) } ?: "null"
+            sb.append("  {\n")
+            sb.append("    \"file\": ${jsonStr(file.name)},\n")
+            sb.append("    \"width\": $width, \"height\": $height, \"frames\": ${rawFrames.size}, \"durationSec\": ${fmt(result.durationSec)},\n")
+            sb.append("    \"detectedLift\": \"${result.detectedLift.name}\", \"cameraView\": \"${result.cameraView.name}\", \"activeSide\": \"${result.activeSide.name}\", \"facingRight\": ${result.facingRight},\n")
+            sb.append("    \"cmPerNormY\": ${fmt(result.cmPerNormY)}, \"overallVerdict\": \"${result.overallVerdict.name}\", \"repCount\": ${result.reps.size},\n")
+            sb.append("    \"rawPlateCount\": $rawPlateCount, \"barValidCount\": $barValid, \"barSpanX\": ${fmt(barSpanX)}, \"maxBarStepX\": ${fmt(maxStepX)},\n")
+            sb.append("    \"reps\": [")
+            result.reps.forEachIndexed { rIdx, r ->
+                val issuesJson = r.issues.joinToString(",") { jsonStr(it) }
+                sb.append("{")
+                sb.append("\"n\":${r.repNumber},\"t0\":${fmt(r.startTimeSec)},\"t1\":${fmt(r.endTimeSec)},")
+                sb.append("\"romCm\":${fmt(r.romCm)},\"pause\":${fmt(r.pauseDurationSec)},\"vel\":${optFmt(r.meanConcentricVelocityMps)},")
+                sb.append("\"driftCm\":${fmt(r.totalHorizontalDriftCm)},\"verdict\":\"${r.verdict.name}\",")
+                sb.append("\"sqDepth\":${optFmt(r.squatDepthDeg)},\"sqIpfCm\":${optFmt(r.squatIpfSurfaceDepthCm)},")
+                sb.append("\"bnLock\":${optFmt(r.lockoutElbowAngleDeg)},\"bnFaDev\":${optFmt(r.forearmDeviationDeg)},")
+                sb.append("\"dlHip\":${optFmt(r.lockoutHipAngleDeg)},\"dlKnee\":${optFmt(r.lockoutKneeAngleDeg)},")
+                sb.append("\"issues\":[$issuesJson]")
+                sb.append("}")
+                if (rIdx < result.reps.lastIndex) sb.append(",")
+            }
+            sb.append("]\n  }")
+            sb.append(if (fIdx < files.lastIndex) ",\n" else "\n")
+
+            val firstIssues = result.reps.flatMap { it.issues }.distinct().take(2).joinToString(" | ")
+            println(
+                String.format(
+                    Locale.US,
+                    "%-34s | %-8s %-10s | reps=%2d | %-17s | cmY=%5.1f | bar=%3d/%3d dX=%.2f jmp=%.2f | %s",
+                    file.name.take(34),
+                    result.detectedLift.name,
+                    result.cameraView.name,
+                    result.reps.size,
+                    result.overallVerdict.name,
+                    result.cmPerNormY,
+                    barValid,
+                    rawFrames.size,
+                    barSpanX,
+                    maxStepX,
+                    firstIssues
+                )
+            )
+        }
+        sb.append("]\n")
+        summaryOut.parentFile?.mkdirs()
+        summaryOut.writeText(sb.toString(), Charsets.UTF_8)
+        println("Batch analyzed ${files.size} traces -> ${summaryOut.absolutePath}")
     }
 
     private fun parseFrames(text: String): List<RawFrameData> {

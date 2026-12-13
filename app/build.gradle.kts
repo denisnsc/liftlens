@@ -122,3 +122,22 @@ tasks.register<JavaExec>("runLocalAnalysis") {
         args = listOf(trace, out, lift, lang)
     }
 }
+
+tasks.register<JavaExec>("runBatchAnalysis") {
+    dependsOn("compileDebugKotlin", "compileDebugUnitTestKotlin")
+    mainClass.set("com.liftlens.app.tools.LocalAnalysisCli")
+    classpath = files(
+        layout.buildDirectory.dir("tmp/kotlin-classes/debug"),
+        layout.buildDirectory.dir("tmp/kotlin-classes/debugUnitTest"),
+        configurations.getByName("debugUnitTestRuntimeClasspath")
+    )
+    doFirst {
+        val traceDir = project.findProperty("traceDir")?.toString()
+            ?: error("Pass -PtraceDir=<dir>")
+        val out = project.findProperty("outFile")?.toString()
+            ?: error("Pass -PoutFile=<path>")
+        val lift = project.findProperty("lift")?.toString() ?: "AUTO"
+        val lang = project.findProperty("lang")?.toString() ?: "EN"
+        args = listOf("--batch", traceDir, out, lift, lang)
+    }
+}

@@ -427,68 +427,129 @@ object NlfPinholeMath {
 
         val w = imageWidth.toFloat()
         val h = imageHeight.toFloat()
-        val perFrameTracked = arrayOfNulls<DetectionBox>(n)
 
-        var prev: DetectionBox? = null
-        var missedStreak = 0
+        // Multi-track Pass 1A association: track every candidate person across the clip rather than
+        // greedily locking onto Frame 0 (which otherwise permanently hijacks tracking onto a static
+        // edge plate-tree/mirror reflection or walk-past bystander that appears before the lifter).
+        class CandidateTrack {
+            val frames = mutableListOf<Pair<Int, DetectionBox>>()
+            var lastIdx: Int = -1
+            lateinit var lastBox: DetectionBox
+        }
 
+        val tracks = mutableListOf<CandidateTrack>()
         for (i in 0 until n) {
             val dets = frameDetections[i].filter { it.width >= w * 0.08f && it.height >= h * 0.10f }
-            if (dets.isEmpty()) {
-                missedStreak++
-                continue
-            }
-            val chosen = if (prev == null || missedStreak >= 15) {
-                // Pick central, prominent lifter box (weight score * sqrt(area) * center proximity)
-                dets.maxByOrNull { b ->
-                    val dx = abs(b.cx - w * 0.5f) / w
-                    val dy = abs(b.cy - h * 0.55f) / h
-                    val centerBonus = (1.15f - 1.1f * dx - 0.5f * dy).coerceAtLeast(0.25f)
-                    b.score * sqrt(b.area.toDouble()).toFloat() * centerBonus
-                }
-            } else {
-                // Track continuity: highest IoU + proximity to previous lifter box
-                dets.mapNotNull { b ->
-                    val iou = boxIoU(prev!!, b)
+            if (dets.isEmpty()) continue
+
+            val usedTrackIndices = HashSet<Int>()
+            // Match highest-confidence / largest detections first
+            val sortedDets = dets.sortedByDescending { it.score * sqrt(it.area.toDouble()).toFloat() }
+            for (det in sortedDets) {
+                var bestTrackIdx = -1
+                var bestMatchScore = Float.NEGATIVE_INFINITY
+                for (tIdx in tracks.indices) {
+                    if (tIdx in usedTrackIndices) continue
+                    val tr = tracks[tIdx]
+                    val gap = i - tr.lastIdx
+                    if (gap <= 0 || gap > 15) continue
+                    val iou = boxIoU(tr.lastBox, det)
                     val distNorm = hypot2(
-                        ((b.cx - prev!!.cx) / w).toDouble(),
-                        ((b.cy - prev!!.cy) / h).toDouble()
+                        ((det.cx - tr.lastBox.cx) / w).toDouble(),
+                        ((det.cy - tr.lastBox.cy) / h).toDouble()
                     ).toFloat()
-                    if (iou < 0.05f && distNorm > 0.25f) null
-                    else b to (iou * 2.5f + (1f - distNorm) + 0.3f * b.score)
-                }.maxByOrNull { it.second }?.first
-            }
-
-            if (chosen != null) {
-                perFrameTracked[i] = chosen
-                prev = chosen
-                missedStreak = 0
-            } else {
-                missedStreak++
+                    if (iou < 0.05f && distNorm > 0.22f) continue
+                    val matchScore = iou * 2.5f + (1f - distNorm) + 0.3f * det.score
+                    if (matchScore > bestMatchScore) {
+                        bestMatchScore = matchScore
+                        bestTrackIdx = tIdx
+                    }
+                }
+                if (bestTrackIdx >= 0) {
+                    val tr = tracks[bestTrackIdx]
+                    tr.frames += i to det
+                    tr.lastIdx = i
+                    tr.lastBox = det
+                    usedTrackIndices += bestTrackIdx
+                } else {
+                    val tr = CandidateTrack()
+                    tr.frames += i to det
+                    tr.lastIdx = i
+                    tr.lastBox = det
+                    tracks += tr
+                    usedTrackIndices += tracks.lastIndex
+                }
             }
         }
 
-        val validBoxes = perFrameTracked.filterNotNull()
-        if (validBoxes.size < 3) {
-            return perFrameTracked.toList()
+        if (tracks.isEmpty()) return List(n) { null }
+
+        // Score every track globally by duration, box prominence, centrality, and real lifter motion
+        // (penalizing stationary background racks/posters/reflections with near-zero movement).
+        val maxDim = max(w, h).coerceAtLeast(1f)
+        val bestTrack = tracks.maxByOrNull { tr ->
+            val boxes = tr.frames.map { it.second }
+            val count = boxes.size
+            val areas = boxes.map { it.area }.sorted()
+            val medArea = areas[areas.size / 2]
+            val scores = boxes.map { it.score }.sorted()
+            val medScore = scores[scores.size / 2]
+            val cxs = boxes.map { it.cx }.sorted()
+            val cys = boxes.map { it.cy }.sorted()
+            val medCx = cxs[cxs.size / 2]
+            val medCy = cys[cys.size / 2]
+            val dx = abs(medCx - w * 0.5f) / w
+            val dy = abs(medCy - h * 0.52f) / h
+            val centerBonus = (1.25f - 1.4f * dx - 0.45f * dy).coerceAtLeast(0.15f)
+
+            val motionBonus = if (count >= 5) {
+                val lo = (count * 0.05f).toInt().coerceIn(0, count - 1)
+                val hi = (count * 0.95f).toInt().coerceIn(0, count - 1)
+                val y0s = boxes.map { it.y0 }.sorted()
+                val x0s = boxes.map { it.x0 }.sorted()
+                val motionPx = (y0s[hi] - y0s[lo]) + (x0s[hi] - x0s[lo])
+                if (motionPx < maxDim * 0.03f) 0.20f else 1.0f
+            } else 0.85f
+
+            count.toFloat() * medScore * sqrt(medArea.toDouble()).toFloat() * centerBonus * motionBonus
+        } ?: return List(n) { null }
+
+        val perFrameTracked = arrayOfNulls<DetectionBox>(n)
+        for ((frameIdx, box) in bestTrack.frames) {
+            perFrameTracked[frameIdx] = box
         }
 
-        // Robust full-set envelope using 5th/95th percentiles of tracked lifter edges + 8% padding
-        // so one bad outlier box cannot blow up the crop, while plate occlusion can never shrink it.
-        val x0s = validBoxes.map { it.x0 }.sorted()
-        val y0s = validBoxes.map { it.y0 }.sorted()
-        val x1s = validBoxes.map { it.x1 }.sorted()
-        val y1s = validBoxes.map { it.y1 }.sorted()
+        val validBoxes = bestTrack.frames.map { it.second }
+        if (validBoxes.isEmpty()) {
+            return List(n) { null }
+        }
 
-        val loIdx = (validBoxes.size * 0.05f).toInt().coerceIn(0, validBoxes.lastIndex)
-        val hiIdx = (validBoxes.size * 0.95f).toInt().coerceIn(0, validBoxes.lastIndex)
+        // Exclude close-up "press REC / press STOP" frames where the lifter walks right up to the
+        // camera (box area > 2.2x clip median area). Without this filter, 10% of close-up camera
+        // approach frames blow the locked envelope up to the entire frame and shrink a distant
+        // lifter 3-4x inside NLF's 384x384 crop, spiking 3D uncertainty above 500 mm.
+        val sortedAreas = validBoxes.map { it.area }.sorted()
+        val medianArea = sortedAreas[sortedAreas.size / 2]
+        val setBoxes = validBoxes.filter { it.area <= medianArea * 2.2f }
+            .takeIf { it.size >= max(3, (validBoxes.size * 0.45f).toInt()) }
+            ?: validBoxes
+
+        // Robust full-set envelope using 10th/90th percentiles of active-set lifter edges + 10% padding
+        // so walk-in/walk-out transitions cannot blow up the crop, while plate occlusion never shrinks it.
+        val x0s = setBoxes.map { it.x0 }.sorted()
+        val y0s = setBoxes.map { it.y0 }.sorted()
+        val x1s = setBoxes.map { it.x1 }.sorted()
+        val y1s = setBoxes.map { it.y1 }.sorted()
+
+        val loIdx = if (setBoxes.size >= 5) (setBoxes.size * 0.10f).toInt().coerceIn(0, setBoxes.lastIndex) else 0
+        val hiIdx = if (setBoxes.size >= 5) (setBoxes.size * 0.90f).toInt().coerceIn(0, setBoxes.lastIndex) else setBoxes.lastIndex
 
         val envX0 = x0s[loIdx]
         val envY0 = y0s[loIdx]
         val envX1 = x1s[hiIdx]
         val envY1 = y1s[hiIdx]
-        val padX = (envX1 - envX0) * 0.08f
-        val padY = (envY1 - envY0) * 0.08f
+        val padX = (envX1 - envX0) * 0.10f
+        val padY = (envY1 - envY0) * 0.10f
 
         val envelope = DetectionBox(
             x0 = (envX0 - padX).coerceIn(0f, w - 16f),
@@ -498,21 +559,13 @@ object NlfPinholeMath {
             score = 1f
         )
 
-        // Emit the locked envelope on frames where the lifter is present (or bridged within <= 6 frames
-        // inside the active clip), leaving empty pre-walk-in / post-walk-out frames null.
+        // Emit the locked envelope continuously across the active span [firstPresent..lastPresent]
+        // so slow supine bench reps where YOLOX drops out for 3+ seconds never punch mid-set holes,
+        // while leaving empty pre-walk-in / post-walk-out frames null.
         val firstPresent = perFrameTracked.indexOfFirst { it != null }
         val lastPresent = perFrameTracked.indexOfLast { it != null }
         return List(n) { i ->
-            when {
-                i < firstPresent || i > lastPresent -> null
-                perFrameTracked[i] != null -> envelope
-                else -> {
-                    // Bridge short occlusions (up to 8 frames) inside active set
-                    val hasNear = ((max(firstPresent, i - 8))..(min(lastPresent, i + 8)))
-                        .any { perFrameTracked[it] != null }
-                    if (hasNear) envelope else null
-                }
-            }
+            if (i in firstPresent..lastPresent) envelope else null
         }
     }
 
@@ -520,30 +573,21 @@ object NlfPinholeMath {
         val envelope: DetectionBox?,
         val activeTimestampsUs: LongArray
     ) {
-        /** Returns the locked envelope when [tsUs] lies within [marginUs] of an active lifter sample. */
+        /** Returns the locked envelope when [tsUs] lies inside the active lifter span (±[marginUs]). */
         fun boxForTimestamp(tsUs: Long, marginUs: Long = 500_000L): DetectionBox? {
             val env = envelope ?: return null
             if (activeTimestampsUs.isEmpty()) return null
             if (tsUs < activeTimestampsUs.first() - marginUs || tsUs > activeTimestampsUs.last() + marginUs) {
                 return null
             }
-            // Binary search nearest active timestamp
-            var lo = 0
-            var hi = activeTimestampsUs.lastIndex
-            while (lo < hi) {
-                val mid = (lo + hi) ushr 1
-                if (activeTimestampsUs[mid] < tsUs) lo = mid + 1 else hi = mid
-            }
-            val dCur = abs(activeTimestampsUs[lo] - tsUs)
-            val dPrev = if (lo > 0) abs(activeTimestampsUs[lo - 1] - tsUs) else Long.MAX_VALUE
-            return if (min(dCur, dPrev) <= marginUs * 2L) env else null
+            return env
         }
     }
 
     /**
      * Builds a locked full-set lifter envelope from sparse Pass 1A person detections (~3 fps)
      * so Pass 1A runs ~7x faster while giving every Pass 1B frame (~22 fps) the exact same
-     * full-set locked crop box.
+     * full-set locked crop box. Falls back to full-frame when YOLOX fails on unusual supine views.
      */
     fun buildSparseEnvelopePlan(
         timestampsUs: LongArray,
@@ -556,6 +600,10 @@ object NlfPinholeMath {
         }
         val locked = buildLockedEnvelopeBoxes(frameDetections, imageWidth, imageHeight)
         val env = locked.firstOrNull { it != null }
+        if (env == null) {
+            val fullFrame = DetectionBox(0f, 0f, imageWidth.toFloat(), imageHeight.toFloat(), 0.5f)
+            return SparseEnvelopePlan(fullFrame, timestampsUs.copyOf())
+        }
         val activeTs = ArrayList<Long>(locked.size)
         for (i in locked.indices) {
             if (locked[i] != null && i < timestampsUs.size) {

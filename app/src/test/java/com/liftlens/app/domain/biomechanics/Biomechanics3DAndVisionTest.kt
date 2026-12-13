@@ -871,4 +871,275 @@ class Biomechanics3DAndVisionTest {
         }
         assertEquals("Lockout bar tracking must have zero gated dropouts", 11, lockoutTracked)
     }
+
+    @Test
+    fun frontBenchIgnoresPingPongPlatesAndDownwardCameraPitchForearmTilt() {
+        val width = 960
+        val height = 928
+        val dtUs = 50_000L
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+
+        fun addFrame(progress: Float) {
+            // Vertical forearms in 2D coronal plane (~3 deg), but downward camera pitch introduces
+            // +160 mm Z offset between elbow and wrist in camera space (raw 3D tilt ~32 deg!).
+            val wristY = 0.30f + 0.14f * progress
+            val elbowY = wristY + 0.16f
+            val pose2d = PoseLandmarks(
+                leftShoulder = Point2D(0.60f, 0.54f), rightShoulder = Point2D(0.40f, 0.54f),
+                leftElbow = Point2D(0.68f, elbowY), rightElbow = Point2D(0.32f, elbowY),
+                leftWrist = Point2D(0.69f, wristY), rightWrist = Point2D(0.31f, wristY),
+                leftHip = Point2D(0.57f, 0.53f), rightHip = Point2D(0.43f, 0.53f),
+                leftKnee = Point2D(0.70f, 0.72f), rightKnee = Point2D(0.30f, 0.72f),
+                leftAnkle = Point2D(0.64f, 0.90f), rightAnkle = Point2D(0.36f, 0.90f)
+            )
+            // Straight locked-out arms at progress=0 (~171 deg), bent (~98 deg) at chest progress=1
+            val wristYmm = -390f + 310f * progress
+            val elbowYmm = -120f + 320f * progress
+            val elbowXmm = 290f + 60f * progress
+            val pose3d = PoseLandmarks3D(
+                leftShoulder = Point3D(160f, 110f, 2050f, 95f),
+                rightShoulder = Point3D(-160f, 110f, 2050f, 95f),
+                leftElbow = Point3D(elbowXmm, elbowYmm, 1980f, 95f),
+                rightElbow = Point3D(-elbowXmm, elbowYmm, 1980f, 95f),
+                leftWrist = Point3D(410f, wristYmm, 2150f, 95f),
+                rightWrist = Point3D(-410f, wristYmm, 2150f, 95f),
+                leftHip = Point3D(130f, 120f, 1650f, 80f),
+                rightHip = Point3D(-130f, 120f, 1650f, 80f),
+                leftKnee = Point3D(290f, 340f, 1380f, 75f),
+                rightKnee = Point3D(-290f, 340f, 1380f, 75f),
+                leftAnkle = Point3D(240f, 720f, 1420f, 75f),
+                rightAnkle = Point3D(-240f, 720f, 1420f, 75f)
+            )
+            // Simulate RF-DETR ping-ponging wildly between LEFT plate (x=0.12) and RIGHT plate (x=0.84)
+            // and dropping out at lockout — previously zeroed out ALL reps on bad05!
+            val pingPongPlate = when {
+                progress < 0.25f -> null
+                (idx / 4) % 2 == 0 -> Point2D(0.12f, wristY, 0.91f)
+                else -> Point2D(0.84f, wristY, 0.91f)
+            }
+            frames += RawFrameData(
+                timestampUs = idx++ * dtUs,
+                pose = pose2d,
+                refinedBarPoint = pingPongPlate,
+                pose3d = pose3d,
+                barConfidence = pingPongPlate?.confidence ?: 0f
+            )
+        }
+
+        repeat(10) { addFrame(0f) }
+        for (k in 1..18) addFrame(k / 18f)
+        repeat(12) { addFrame(1f) }
+        for (k in 1..18) addFrame(1f - k / 18f)
+        repeat(12) { addFrame(0f) }
+
+        val res = PowerliftingAnalyzer.analyze(
+            rawFrames = frames,
+            videoWidth = width,
+            videoHeight = height,
+            config = AnalysisConfig(selectedLift = LiftType.AUTO, language = AppLanguage.EN, strictIpfJudgeMode = true)
+        )
+        assertEquals(LiftType.BENCH, res.detectedLift)
+        assertEquals(com.liftlens.app.domain.model.CameraView.FRONT, res.cameraView)
+        assertEquals("Front bench must ignore left/right ping-pong plates and detect rep cleanly", 1, res.reps.size)
+        val rep = res.reps[0]
+        assertEquals("Clean front bench with vertical 2D forearms despite camera Z-pitch must pass", Verdict.GOOD_LIFT, rep.verdict)
+        assertTrue("Must not fabricate 3D camera-pitch forearm tilt: ${rep.issues}",
+            rep.issues.none { it.contains("Forearm", ignoreCase = true) })
+        assertTrue("Coronal forearm deviation should stay < 10 deg, got ${rep.forearmDeviationDeg}",
+            (rep.forearmDeviationDeg ?: 0f) < 10f)
+    }
+
+    @Test
+    fun stationaryFloorPlateDecoyIsStrippedAndPoseFallbackRescuesBrokenPlateTrack() {
+        val width = 1080
+        val height = 1920
+        val dtUs = 50_000L
+
+        fun buildSideDeadliftFrames(injectDecoyCluster: Boolean, breakPlateTrackCompletely: Boolean): List<RawFrameData> {
+            val frames = mutableListOf<RawFrameData>()
+            var idx = 0
+            fun addFrame(progress: Float) {
+                val shX = 240f * (1f - progress) - 20f * progress
+                val shY = -280f - 440f * progress
+                val hpX = -220f * (1f - progress)
+                val hpY = -120f - 90f * progress
+                val knX = -60f * (1f - progress) + 10f * progress
+                val knY = 170f
+                val anX = 0f
+                val anY = 560f
+                val wrX = 40f
+                val wrY = shY + 500f
+                val zMid = 2000f
+                val pose3d = PoseLandmarks3D(
+                    leftShoulder = Point3D(shX, shY, zMid + 170f, 50f),
+                    rightShoulder = Point3D(shX, shY, zMid - 170f, 50f),
+                    leftHip = Point3D(hpX, hpY, zMid + 90f, 45f),
+                    rightHip = Point3D(hpX, hpY, zMid - 90f, 45f),
+                    leftKnee = Point3D(knX, knY, zMid + 90f, 50f),
+                    rightKnee = Point3D(knX, knY, zMid - 90f, 50f),
+                    leftAnkle = Point3D(anX, anY, zMid + 90f, 55f),
+                    rightAnkle = Point3D(anX, anY, zMid - 90f, 55f),
+                    leftWrist = Point3D(wrX, wrY, zMid + 190f, 65f),
+                    rightWrist = Point3D(wrX, wrY, zMid - 190f, 65f)
+                )
+                fun to2(p: Point3D) = Point2D(
+                    x = (0.58f + p.xMm / 1900f).coerceIn(0.05f, 0.95f),
+                    y = (0.58f + p.yMm / 2100f).coerceIn(0.05f, 0.95f),
+                    confidence = 0.95f
+                )
+                val pose2d = PoseLandmarks(
+                    nose = Point2D(to2(pose3d.rightShoulder!!).x + 0.05f, to2(pose3d.rightShoulder!!).y - 0.05f),
+                    leftShoulder = to2(pose3d.leftShoulder!!), rightShoulder = to2(pose3d.rightShoulder!!),
+                    leftHip = to2(pose3d.leftHip!!), rightHip = to2(pose3d.rightHip!!),
+                    leftKnee = to2(pose3d.leftKnee!!), rightKnee = to2(pose3d.rightKnee!!),
+                    leftAnkle = to2(pose3d.leftAnkle!!), rightAnkle = to2(pose3d.rightAnkle!!),
+                    leftWrist = to2(pose3d.leftWrist!!), rightWrist = to2(pose3d.rightWrist!!)
+                )
+                val truePlateY = 0.72f - 0.24f * progress
+                val plate = when {
+                    breakPlateTrackCompletely -> Point2D(0.40f, 0.84f, 0.96f) // stuck 100% on floor plate!
+                    injectDecoyCluster && progress < 0.15f && idx % 2 == 0 -> Point2D(0.38f, 0.84f, 0.96f) // floor decoy!
+                    else -> Point2D(0.68f, truePlateY, 0.95f)
+                }
+                frames += RawFrameData(
+                    timestampUs = idx++ * dtUs,
+                    pose = pose2d,
+                    refinedBarPoint = plate,
+                    pose3d = pose3d,
+                    barConfidence = plate.confidence
+                )
+            }
+            repeat(12) { addFrame(0f) }
+            for (k in 1..18) addFrame(k / 18f)
+            repeat(10) { addFrame(1f) }
+            for (k in 1..16) addFrame(1f - k / 16f)
+            repeat(12) { addFrame(0f) }
+            return frames
+        }
+
+        // 1. Stationary green floor plate decoy cluster must be stripped by sanitizePlateTrack
+        val decoyRes = PowerliftingAnalyzer.analyze(
+            rawFrames = buildSideDeadliftFrames(injectDecoyCluster = true, breakPlateTrackCompletely = false),
+            videoWidth = width,
+            videoHeight = height,
+            config = AnalysisConfig(selectedLift = LiftType.DEADLIFT, strictIpfJudgeMode = true)
+        )
+        assertEquals("Decoy floor plate must be stripped and rep detected cleanly", 1, decoyRes.reps.size)
+        assertEquals(Verdict.GOOD_LIFT, decoyRes.reps[0].verdict)
+        // Pinhole foreground plate scale (~0.61 at z=2000mm) must keep ROM realistic (< 75 cm, not 105+ cm)
+        assertTrue("Parallax-corrected deadlift ROM should be realistic (< 75 cm), got ${decoyRes.reps[0].romCm}",
+            decoyRes.reps[0].romCm < 75f)
+
+        // 2. If RF-DETR locks 100% onto a stationary floor plate (yielding 0 reps), pose-anchor fallback must rescue!
+        val fallbackRes = PowerliftingAnalyzer.analyze(
+            rawFrames = buildSideDeadliftFrames(injectDecoyCluster = false, breakPlateTrackCompletely = true),
+            videoWidth = width,
+            videoHeight = height,
+            config = AnalysisConfig(selectedLift = LiftType.DEADLIFT, strictIpfJudgeMode = true)
+        )
+        assertEquals("Automatic pose-anchor fallback must rescue rep when plate track stalls on floor plate", 1, fallbackRes.reps.size)
+        assertEquals(Verdict.GOOD_LIFT, fallbackRes.reps[0].verdict)
+    }
+
+    @Test
+    fun squatTrueBottomOcclusionGuardAnd3DRerackRejectionAndContinuousEnvelope() {
+        val width = 1080
+        val height = 1920
+        val dtUs = 50_000L
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+
+        fun addSquatFrame(progress: Float, occludeBottom: Boolean = false, kneeOverrideDeg: Boolean = false) {
+            val kneeYmm = 650f
+            val hipYmm = 200f + 510f * progress // bottom = 710mm (below knee -> -8.5 deg)
+            val hipXmm = -390f * progress
+            val shYmm = hipYmm - 480f + 70f * progress
+            val shXmm = hipXmm + 180f * progress
+            val isTrueBottom = progress >= 0.78f
+            val hipUnc = if (occludeBottom && isTrueBottom) 340f else 70f
+            val kneeUnc = if (occludeBottom && isTrueBottom) 380f else 70f
+            val ankXmm = if (kneeOverrideDeg) -220f else -30f
+
+            val pose2d = PoseLandmarks(
+                nose = Point2D(0.54f, 0.25f + 0.20f * progress),
+                rightShoulder = Point2D(0.50f, 0.30f + 0.22f * progress),
+                rightElbow = Point2D(0.47f, 0.38f + 0.22f * progress),
+                rightWrist = Point2D(0.49f, 0.31f + 0.22f * progress),
+                rightHip = Point2D(0.50f - 0.12f * progress, 0.48f + 0.22f * progress),
+                rightKnee = Point2D(0.52f + 0.06f * progress, 0.67f),
+                rightAnkle = Point2D(0.50f, 0.86f)
+            )
+            val pose3d = PoseLandmarks3D(
+                rightShoulder = Point3D(shXmm, shYmm, 3000f, 70f),
+                rightHip = Point3D(hipXmm, hipYmm, 3000f, hipUnc),
+                rightKnee = Point3D(0f, kneeYmm, 3000f, kneeUnc),
+                rightAnkle = Point3D(ankXmm, 1080f, 3000f, 65f),
+                rightWrist = Point3D(shXmm - 20f, shYmm + 20f, 3000f, 80f)
+            )
+            frames += RawFrameData(timestampUs = idx++ * dtUs, pose = pose2d, pose3d = pose3d)
+        }
+
+        // Rep 1: true bottom occluded behind safety rail, but half-stood-up edges (progress=0.55) visible!
+        repeat(10) { addSquatFrame(0f) }
+        for (k in 1..14) addSquatFrame(k / 14f, occludeBottom = true)
+        repeat(4) { addSquatFrame(1f, occludeBottom = true) }
+        for (k in 1..14) addSquatFrame(1f - k / 14f, occludeBottom = true)
+        repeat(10) { addSquatFrame(0f) }
+        // Post-set rerack dip: bar dips slightly (progress=0.32 -> +52 deg thigh!) while stepping forward
+        for (k in 1..10) addSquatFrame(0.32f * (k / 10f), kneeOverrideDeg = true)
+        repeat(4) { addSquatFrame(0.32f, kneeOverrideDeg = true) }
+        for (k in 1..10) addSquatFrame(0.32f * (1f - k / 10f), kneeOverrideDeg = true)
+        repeat(10) { addSquatFrame(0f) }
+
+        val res = PowerliftingAnalyzer.analyze(
+            rawFrames = frames,
+            videoWidth = width,
+            videoHeight = height,
+            config = AnalysisConfig(selectedLift = LiftType.SQUAT, strictIpfJudgeMode = true)
+        )
+        assertEquals("Standing rerack dip at +52 deg must be rejected even if one knee steps", 1, res.reps.size)
+        assertNull("Occluded true bottom must NOT accept half-stood-up edge frames as high squat", res.reps[0].squatDepthDeg)
+        assertEquals(Verdict.INSUFFICIENT_DATA, res.reps[0].verdict)
+
+        // Also verify Pass 1A continuous envelope never punches holes during a 4-second supine YOLOX dropout
+        val sparseTs = LongArray(20) { it * 330_000L }
+        val lifter = NlfPinholeMath.DetectionBox(120f, 200f, 600f, 680f, 0.7f)
+        val dets = List(20) { i -> if (i == 2 || i == 17) listOf(lifter) else emptyList() }
+        val plan = NlfPinholeMath.buildSparseEnvelopePlan(sparseTs, dets, 720, 1280)
+        assertNotNull("Mid-set 4s YOLOX dropout must still resolve locked envelope", plan.boxForTimestamp(3_000_000L))
+        assertNull("Pre-walk-in timestamp outside margin stays null", plan.boxForTimestamp(0L))
+
+        // All-empty YOLOX detections fall back safely to full-frame box instead of returning 0 poses
+        val emptyPlan = NlfPinholeMath.buildSparseEnvelopePlan(sparseTs, List(20) { emptyList() }, 720, 1280)
+        assertNotNull("All-empty Pass 1A must fall back to full-frame box", emptyPlan.boxForTimestamp(3_000_000L))
+
+        // Close-up "press REC / press STOP" frames (> 2.2x median area) must NOT blow up the locked crop
+        val distantLifter = NlfPinholeMath.DetectionBox(150f, 220f, 280f, 460f, 0.9f) // 130x240
+        val closeupCamera = NlfPinholeMath.DetectionBox(0f, 0f, 404f, 718f, 0.95f)   // 404x718 (9.3x area!)
+        val recStopDets = List(30) { i ->
+            if (i < 3 || i >= 27) listOf(closeupCamera) else listOf(distantLifter)
+        }
+        val recStopLocked = NlfPinholeMath.buildLockedEnvelopeBoxes(recStopDets, 404, 720)
+        val envBox = requireNotNull(recStopLocked[15])
+        assertTrue("REC/STOP close-ups must not blow up envelope width (got ${envBox.width})", envBox.width < 200f)
+        assertTrue("REC/STOP close-ups must not blow up envelope height (got ${envBox.height})", envBox.height < 350f)
+
+        // Frame-0 static edge false positive (e.g. black weight tree on left edge) must NOT hijack
+        // Pass 1A away from the real moving central lifter who appears from frame 2 onward!
+        val staticEdgeDecoy = NlfPinholeMath.DetectionBox(25f, 385f, 88f, 495f, 0.85f)
+        val multiTrackDets = List(25) { i ->
+            if (i < 2) {
+                listOf(staticEdgeDecoy)
+            } else {
+                val dy = if (i in 10..15) 90f else 0f
+                val centralLifter = NlfPinholeMath.DetectionBox(130f, 190f + dy, 285f, 540f, 0.90f)
+                listOf(staticEdgeDecoy, centralLifter)
+            }
+        }
+        val multiLocked = NlfPinholeMath.buildLockedEnvelopeBoxes(multiTrackDets, 404, 720)
+        val picked = requireNotNull(multiLocked[12])
+        assertTrue("Multi-track Pass 1A must pick central moving lifter, not Frame-0 static edge decoy (got cx=${picked.cx})",
+            picked.cx in 140f..260f && picked.width > 120f)
+    }
 }

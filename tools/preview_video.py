@@ -129,37 +129,75 @@ def extract_trace_nlf_onnx(video_path: str, trace_path: str, model_dir: str):
         union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
         return inter / union if union > 1e-3 else 0.0
 
-    tracked = [None] * len(sampled)
-    prev = None
-    missed = 0
+    # Global multi-track association (exact mirror of NlfPinholeMath.buildLockedEnvelopeBoxes)
+    tracks = []
     for i, boxes in enumerate(per_frame_dets):
         if not boxes:
-            missed += 1
             continue
-        if prev is None or missed >= 15:
-            best = max(boxes, key=lambda b: b[4] * math.sqrt((b[2] - b[0]) * (b[3] - b[1])) * max(0.25, 1.15 - 1.1 * abs(((b[0] + b[2]) * 0.5 - aw * 0.5) / aw)))
-        else:
-            cands = []
-            for b in boxes:
-                ov = iou(prev, b)
-                dn = math.hypot(((b[0] + b[2]) * 0.5 - (prev[0] + prev[2]) * 0.5) / aw, ((b[1] + b[3]) * 0.5 - (prev[1] + prev[3]) * 0.5) / ah)
-                if ov >= 0.05 or dn <= 0.25:
-                    cands.append((ov * 2.5 + (1.0 - dn) + 0.3 * b[4], b))
-            best = max(cands, key=lambda x: x[0])[1] if cands else None
-        if best is not None:
-            tracked[i] = best
-            prev = best
-            missed = 0
-        else:
-            missed += 1
+        used_t = set()
+        for det in sorted(boxes, key=lambda b: b[4] * math.sqrt((b[2] - b[0]) * (b[3] - b[1])), reverse=True):
+            best_ti, best_ms = -1, -1e9
+            for ti, tr in enumerate(tracks):
+                if ti in used_t:
+                    continue
+                gap = i - tr["last_i"]
+                if gap <= 0 or gap > 15:
+                    continue
+                lb = tr["last_b"]
+                ov = iou(lb, det)
+                dn = math.hypot(((det[0] + det[2]) * 0.5 - (lb[0] + lb[2]) * 0.5) / aw,
+                                ((det[1] + det[3]) * 0.5 - (lb[1] + lb[3]) * 0.5) / ah)
+                if ov < 0.05 and dn > 0.22:
+                    continue
+                ms = ov * 2.5 + (1.0 - dn) + 0.3 * det[4]
+                if ms > best_ms:
+                    best_ms, best_ti = ms, ti
+            if best_ti >= 0:
+                tracks[best_ti]["frames"].append((i, det))
+                tracks[best_ti]["last_i"] = i
+                tracks[best_ti]["last_b"] = det
+                used_t.add(best_ti)
+            else:
+                tracks.append({"frames": [(i, det)], "last_i": i, "last_b": det})
+                used_t.add(len(tracks) - 1)
+
+    tracked = [None] * len(sampled)
+    if tracks:
+        max_dim = max(float(aw), float(ah), 1.0)
+        def score_track(tr):
+            bs = [b for _, b in tr["frames"]]
+            cnt = len(bs)
+            areas = sorted((b[2] - b[0]) * (b[3] - b[1]) for b in bs)
+            scs = sorted(b[4] for b in bs)
+            cxs = sorted((b[0] + b[2]) * 0.5 for b in bs)
+            cys = sorted((b[1] + b[3]) * 0.5 for b in bs)
+            dx = abs(cxs[cnt // 2] - aw * 0.5) / aw
+            dy = abs(cys[cnt // 2] - ah * 0.52) / ah
+            c_bonus = max(0.15, 1.25 - 1.4 * dx - 0.45 * dy)
+            if cnt >= 5:
+                y0s = sorted(b[1] for b in bs); x0s = sorted(b[0] for b in bs)
+                lo_m, hi_m = int(cnt * 0.05), min(cnt - 1, int(cnt * 0.95))
+                m_bonus = 0.20 if ((y0s[hi_m] - y0s[lo_m]) + (x0s[hi_m] - x0s[lo_m])) < max_dim * 0.03 else 1.0
+            else:
+                m_bonus = 0.85
+            return cnt * scs[cnt // 2] * math.sqrt(areas[cnt // 2]) * c_bonus * m_bonus
+        best_tr = max(tracks, key=score_track)
+        for fi, b in best_tr["frames"]:
+            tracked[fi] = b
 
     valid_b = [b for b in tracked if b is not None]
     envelope = None
-    if len(valid_b) >= 3:
-        x0s = sorted(b[0] for b in valid_b); y0s = sorted(b[1] for b in valid_b)
-        x1s = sorted(b[2] for b in valid_b); y1s = sorted(b[3] for b in valid_b)
-        lo, hi = int(len(valid_b) * 0.05), min(len(valid_b) - 1, int(len(valid_b) * 0.95))
-        px, py = (x1s[hi] - x0s[lo]) * 0.08, (y1s[hi] - y0s[lo]) * 0.08
+    if valid_b:
+        areas = sorted((b[2] - b[0]) * (b[3] - b[1]) for b in valid_b)
+        med_area = areas[len(areas) // 2]
+        set_b = [b for b in valid_b if (b[2] - b[0]) * (b[3] - b[1]) <= med_area * 2.2]
+        if len(set_b) < max(3, int(len(valid_b) * 0.45)):
+            set_b = valid_b
+        x0s = sorted(b[0] for b in set_b); y0s = sorted(b[1] for b in set_b)
+        x1s = sorted(b[2] for b in set_b); y1s = sorted(b[3] for b in set_b)
+        lo = int(len(set_b) * 0.10) if len(set_b) >= 5 else 0
+        hi = min(len(set_b) - 1, int(len(set_b) * 0.90)) if len(set_b) >= 5 else len(set_b) - 1
+        px, py = (x1s[hi] - x0s[lo]) * 0.10, (y1s[hi] - y0s[lo]) * 0.10
         envelope = (max(0.0, x0s[lo] - px), max(0.0, y0s[lo] - py), min(float(aw), x1s[hi] + px), min(float(ah), y1s[hi] + py))
 
     # Pinhole intrinsics for aw x ah

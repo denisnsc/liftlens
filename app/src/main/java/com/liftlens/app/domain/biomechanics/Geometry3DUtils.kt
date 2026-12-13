@@ -1,6 +1,7 @@
 package com.liftlens.app.domain.biomechanics
 
 import com.liftlens.app.domain.model.BodySide
+import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.Point3D
 import com.liftlens.app.domain.model.PoseLandmarks
 import com.liftlens.app.domain.model.PoseLandmarks3D
@@ -320,8 +321,9 @@ object Geometry3DUtils {
 
     /**
      * Estimate metric camera scale (`cmPerNormY`) directly from paired 2D + 3D skeletal bone lengths
-     * (torso & femurs) without depending on the user's height slider. Returns null if fewer than
-     * 5 reliable paired segments exist.
+     * (torso, femurs, tibiae, shoulder span, forearms) without depending on the user's height slider.
+     * Including tibiae, shoulder width, and forearms ensures foot-end bench views (where torso and
+     * femurs point along the camera Z-axis) still obtain accurate metric calibration.
      */
     fun estimateCmPerNormYFrom3D(
         poses2d: List<PoseLandmarks?>,
@@ -335,14 +337,21 @@ object Geometry3DUtils {
             val p2 = poses2d[i] ?: continue
             val p3 = poses3d[i] ?: continue
 
-            fun addBone(a2: com.liftlens.app.domain.model.Point2D?, b2: com.liftlens.app.domain.model.Point2D?, a3: Point3D?, b3: Point3D?) {
+            fun addBone(
+                a2: com.liftlens.app.domain.model.Point2D?,
+                b2: com.liftlens.app.domain.model.Point2D?,
+                a3: Point3D?,
+                b3: Point3D?,
+                minCm: Float = 20f,
+                maxCm: Float = 80f
+            ) {
                 if (a2 == null || b2 == null || a3 == null || b3 == null) return
                 if (!a3.isReliable(maxUncMm) || !b3.isReliable(maxUncMm)) return
                 val d2 = GeometryUtils.distanceNormY(a2, b2, aspectRatio)
                 val d3Cm = distanceCm(a3, b3)
                 // Only use segments that are not strongly foreshortened in 2D
-                val dzRatio = kotlin.math.abs(a3.zMm - b3.zMm) / max(distanceMm(a3, b3), 1f)
-                if (d2 in 0.06f..0.60f && d3Cm in 20f..80f && dzRatio < 0.55f) {
+                val dzRatio = abs(a3.zMm - b3.zMm) / max(distanceMm(a3, b3), 1f)
+                if (d2 in 0.06f..0.60f && d3Cm in minCm..maxCm && dzRatio < 0.55f) {
                     ratios += (d3Cm / d2)
                 }
             }
@@ -351,9 +360,64 @@ object Geometry3DUtils {
             addBone(p2.rightShoulder, p2.rightHip, p3.rightShoulder, p3.rightHip)
             addBone(p2.leftHip, p2.leftKnee, p3.leftHip, p3.leftKnee)
             addBone(p2.rightHip, p2.rightKnee, p3.rightHip, p3.rightKnee)
+            addBone(p2.leftKnee, p2.leftAnkle, p3.leftKnee, p3.leftAnkle)
+            addBone(p2.rightKnee, p2.rightAnkle, p3.rightKnee, p3.rightAnkle)
+            addBone(p2.leftShoulder, p2.rightShoulder, p3.leftShoulder, p3.rightShoulder, minCm = 24f, maxCm = 65f)
+            addBone(p2.leftElbow, p2.leftWrist, p3.leftElbow, p3.leftWrist, minCm = 18f, maxCm = 42f)
+            addBone(p2.rightElbow, p2.rightWrist, p3.rightElbow, p3.rightWrist, minCm = 18f, maxCm = 42f)
         }
         if (ratios.size < 5) return null
         ratios.sort()
         return ratios[ratios.size / 2].coerceIn(100f, 550f)
+    }
+
+    /**
+     * Pinhole perspective depth-ratio scaling factor `(z_plate / z_body)` when tracking the
+     * foreground barbell plate sleeve (~780 mm laterally from the lifter's midline) instead of
+     * body-plane landmarks.
+     *
+     * Because `cmPerNormY` is calibrated at the lifter's body depth `z_body`, raw plate motion in
+     * side/3-4 views is magnified by `z_body / (z_body - 780 * |latZ|)`. Multiplying `cmPerNormY`
+     * by this factor restores true metric ROM, bar velocity, and horizontal bar drift even on
+     * close-up side deadlifts and benches.
+     */
+    fun estimateForegroundPlateScale(
+        poses3d: List<PoseLandmarks3D?>,
+        cameraView: CameraView,
+        maxUncMm: Float = MAX_RELIABLE_UNC_MM
+    ): Float {
+        if (cameraView == CameraView.FRONT || poses3d.isEmpty()) return 1f
+        val bodyZs = mutableListOf<Float>()
+        val absLatZs = mutableListOf<Float>()
+        for (p3 in poses3d) {
+            if (p3 == null) continue
+            val hip = pickReliable(p3.leftHip, p3.rightHip, maxUncMm)
+            val sh = pickReliable(p3.leftShoulder, p3.rightShoulder, maxUncMm)
+            val midZ = when {
+                hip != null && sh != null -> (hip.zMm + sh.zMm) * 0.5f
+                hip != null -> hip.zMm
+                sh != null -> sh.zMm
+                else -> null
+            }
+            if (midZ != null && midZ > 900f) {
+                bodyZs += midZ
+            }
+            val basis = sagittalBasis(p3, maxUncMm)
+            if (basis != null) {
+                // basis.fwdX = latZ = sin(angle from front view) along the barbell shaft axis
+                absLatZs += abs(basis.fwdX).coerceIn(0f, 1f)
+            }
+        }
+        if (bodyZs.size < 5) return 1f
+        bodyZs.sort()
+        val medZ = bodyZs[bodyZs.size / 2]
+        val medAbsLatZ = if (absLatZs.size >= 5) {
+            absLatZs.sort()
+            absLatZs[absLatZs.size / 2]
+        } else {
+            if (cameraView == CameraView.PROFILE) 0.95f else 0.65f
+        }
+        val sleeveOffsetMm = 780f * medAbsLatZ
+        return ((medZ - sleeveOffsetMm) / medZ).coerceIn(0.50f, 1.0f)
     }
 }
