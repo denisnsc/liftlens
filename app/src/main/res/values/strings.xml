@@ -186,6 +186,10 @@
     <string name="report_squat_depth_line">  • Depth: %1$s (%2$s)</string>
     <string name="report_squat_ipf_surface_suffix"> | IPF surface: %1$s %2$s</string>
     <string name="report_squat_torso_line">  • Max torso lean: %1$d° | Knee: %2$s°</string>
+    <string name="report_squat_hip_shift_line">  • Hip shift: %1$s %2$s (%3$s)</string>
+    <string name="report_hip_shift_left">left</string>
+    <string name="report_hip_shift_right">right</string>
+    <string name="report_hip_shift_balanced">balanced</string>
     <string name="report_bench_pause_line">  • Chest pause: %1$s%2$s | Elbow lockout: %3$s°</string>
     <string name="report_bench_forearm_line">  • Forearm angle off vertical: %1$d°%2$s</string>
     <string name="report_bench_jcurve_suffix"> | J-curve: %1$s %2$s</string>
@@ -206,6 +210,8 @@
     <string name="fb_squat_torso_lean">Excessive forward torso lean (%1$d°)</string>
     <string name="fb_squat_good_morning">Hips rise faster than shoulders out of the hole (good-morning pattern)</string>
     <string name="fb_squat_lateral_shift">Noticeable lateral bar shift (%1$s cm) — focus on symmetry</string>
+    <string name="fb_squat_hip_shift_left">Lateral hip shift toward left leg (%1$s cm) — drive evenly through both feet</string>
+    <string name="fb_squat_hip_shift_right">Lateral hip shift toward right leg (%1$s cm) — drive evenly through both feet</string>
     <string name="fb_squat_symmetrical_bar">Balanced symmetrical bar path (%1$s cm spread)</string>
     <string name="fb_squat_forward_drift">Bar drifts forward by %1$s cm — keep balance over midfoot</string>
     <string name="fb_squat_vertical_bar">Straight vertical bar path (%1$s cm spread)</string>

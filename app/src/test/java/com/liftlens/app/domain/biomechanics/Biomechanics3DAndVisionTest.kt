@@ -1142,4 +1142,152 @@ class Biomechanics3DAndVisionTest {
         assertTrue("Multi-track Pass 1A must pick central moving lifter, not Frame-0 static edge decoy (got cx=${picked.cx})",
             picked.cx in 140f..260f && picked.width > 120f)
     }
+
+    @Test
+    fun squat3DHipShiftDetectsRightAndLeftOnFrontAndRearViewsCancelsRollAndIgnoresSideViews() {
+        val width = 720
+        val height = 1280
+        val dtUs = 50_000L
+
+        fun runFrontOrRearSquat(
+            shiftTowardLeftMm: Float,
+            rearView: Boolean = false,
+            cameraRollDeg: Float = 0f,
+            singleFrameSpikeMm: Float = 0f,
+            yawDeg: Float = 0f,
+            lang: AppLanguage = AppLanguage.EN
+        ): com.liftlens.app.domain.model.SetAnalysisResult {
+            val frames = mutableListOf<RawFrameData>()
+            var idx = 0
+            val sign = if (rearView) -1f else 1f
+            val rollRad = Math.toRadians(cameraRollDeg.toDouble())
+            val cosR = kotlin.math.cos(rollRad).toFloat()
+            val sinR = kotlin.math.sin(rollRad).toFloat()
+            val yawRad = Math.toRadians(yawDeg.toDouble())
+            val cosY = kotlin.math.cos(yawRad).toFloat()
+            val sinY = kotlin.math.sin(yawRad).toFloat()
+
+            fun transformPt(localX: Float, localY: Float, localZ: Float): Point3D {
+                // First yaw around Y (lifter orientation relative to camera), then roll in camera XY
+                val yx = localX * cosY + localZ * sinY
+                val yz = -localX * sinY + localZ * cosY + 2600f
+                val rx = yx * cosR - localY * sinR
+                val ry = yx * sinR + localY * cosR
+                return Point3D(rx, ry, yz, 55f)
+            }
+
+            fun addFrame(progress: Float, spikeMm: Float = 0f) {
+                // Pelvis moves down (+Y) and backward (toward +Z for front view, -Z for rear view)
+                val hipY = 100f + 460f * progress // bottom = 560 > knee 500 -> below parallel (-8.6 deg)
+                val hipBack = -240f * progress
+                val kneeY = 500f
+                val kneeFwd = 140f * progress
+                val ankY = 920f
+                val shY = hipY - 460f + 60f * progress
+                val shBack = hipBack + 120f * progress
+
+                // Anatomical lateral shift (+ = toward lifter's LEFT leg, - = toward RIGHT leg)
+                // In local coords: +localX is anatomical LEFT when frontView (sign=+1), -localX when rearView (sign=-1)
+                val shiftLat = (shiftTowardLeftMm * progress + spikeMm) * sign
+                val zSign = sign // front view: forward is -Z; rear view: forward is +Z
+
+                val lHip = transformPt(110f * sign + shiftLat, hipY, -hipBack * zSign)
+                val rHip = transformPt(-110f * sign + shiftLat, hipY, -hipBack * zSign)
+                val lSh = transformPt(185f * sign + shiftLat * 0.2f, shY, -shBack * zSign)
+                val rSh = transformPt(-185f * sign + shiftLat * 0.2f, shY, -shBack * zSign)
+                val lKn = transformPt(190f * sign + shiftLat * 0.3f, kneeY, -kneeFwd * zSign)
+                val rKn = transformPt(-190f * sign + shiftLat * 0.3f, kneeY, -kneeFwd * zSign)
+                val lAnk = transformPt(180f * sign, ankY, 0f)
+                val rAnk = transformPt(-180f * sign, ankY, 0f)
+
+                val p3 = PoseLandmarks3D(
+                    leftShoulder = lSh, rightShoulder = rSh,
+                    leftHip = lHip, rightHip = rHip,
+                    leftKnee = lKn, rightKnee = rKn,
+                    leftAnkle = lAnk, rightAnkle = rAnk,
+                    leftWrist = lSh.copy(xMm = lSh.xMm + 90f * sign, yMm = lSh.yMm + 20f),
+                    rightWrist = rSh.copy(xMm = rSh.xMm - 90f * sign, yMm = rSh.yMm + 20f)
+                )
+                fun to2(p: Point3D) = Point2D(
+                    x = (0.5f + p.xMm / 1300f).coerceIn(0.05f, 0.95f),
+                    y = (0.45f + p.yMm / 2100f).coerceIn(0.05f, 0.95f),
+                    confidence = 0.95f
+                )
+                val p2 = PoseLandmarks(
+                    nose = Point2D(0.5f, to2(lSh).y - 0.08f),
+                    leftShoulder = to2(lSh), rightShoulder = to2(rSh),
+                    leftHip = to2(lHip), rightHip = to2(rHip),
+                    leftKnee = to2(lKn), rightKnee = to2(rKn),
+                    leftAnkle = to2(lAnk), rightAnkle = to2(rAnk),
+                    leftWrist = to2(p3.leftWrist!!), rightWrist = to2(p3.rightWrist!!)
+                )
+                frames += RawFrameData(timestampUs = idx++ * dtUs, pose = p2, pose3d = p3)
+            }
+
+            repeat(10) { addFrame(0f) }
+            for (k in 1..16) addFrame(k / 16f)
+            for (k in 0 until 6) addFrame(1f, spikeMm = if (k == 2) singleFrameSpikeMm else 0f)
+            for (k in 1..16) addFrame(1f - k / 16f)
+            repeat(10) { addFrame(0f) }
+
+            return PowerliftingAnalyzer.analyze(
+                rawFrames = frames,
+                videoWidth = width,
+                videoHeight = height,
+                config = AnalysisConfig(selectedLift = LiftType.SQUAT, language = lang, strictIpfJudgeMode = true)
+            )
+        }
+
+        // 1. Front view, -4.5 cm shift toward anatomical RIGHT leg (even with centered bar!)
+        val frontRight = runFrontOrRearSquat(shiftTowardLeftMm = -45f, rearView = false, lang = AppLanguage.RU)
+        assertEquals(1, frontRight.reps.size)
+        val frRep = frontRight.reps[0]
+        assertNotNull("Front squat must report 3D hip shift", frRep.squatHipShiftCm)
+        assertTrue("Expected right-leg shift <= -3.5 cm, got ${frRep.squatHipShiftCm}", frRep.squatHipShiftCm!! <= -3.5f)
+        assertEquals(Verdict.BORDERLINE, frRep.verdict)
+        assertTrue("RU report must flag right-leg hip shift: ${frontRight.reportText}",
+            frontRight.reportText.contains("к правой ноге"))
+        assertTrue("Symmetrical bar highlight must be suppressed when hip shift is detected: ${frRep.highlights}",
+            frRep.highlights.none { it.contains("симметрич", ignoreCase = true) })
+
+        // 2. Rear view, SAME anatomical RIGHT leg shift (-4.5 cm, opposite screen X!) -> SAME negative sign!
+        val rearRight = runFrontOrRearSquat(shiftTowardLeftMm = -45f, rearView = true, lang = AppLanguage.EN)
+        assertEquals(1, rearRight.reps.size)
+        val rrRep = rearRight.reps[0]
+        assertNotNull("Rear squat must also report 3D hip shift", rrRep.squatHipShiftCm)
+        assertTrue("Rear view right-leg shift must stay negative (<= -3.5 cm), got ${rrRep.squatHipShiftCm}",
+            rrRep.squatHipShiftCm!! <= -3.5f)
+        assertEquals(Verdict.BORDERLINE, rrRep.verdict)
+        assertTrue("EN report must flag right leg on rear view too: ${rearRight.reportText}",
+            rearRight.reportText.contains("toward right leg"))
+
+        // 3. Front view, +4.8 cm shift toward anatomical LEFT leg -> positive sign + left-leg warning
+        val frontLeft = runFrontOrRearSquat(shiftTowardLeftMm = +48f, rearView = false, lang = AppLanguage.DE)
+        assertEquals(1, frontLeft.reps.size)
+        val flRep = frontLeft.reps[0]
+        assertTrue("Expected left-leg shift >= +3.8 cm, got ${flRep.squatHipShiftCm}", (flRep.squatHipShiftCm ?: 0f) >= 3.8f)
+        assertEquals(Verdict.BORDERLINE, flRep.verdict)
+        assertTrue("DE report must flag left leg: ${frontLeft.reportText}",
+            frontLeft.reportText.contains("linkes Bein"))
+
+        // 4. Symmetric squat filmed on a 4-degree rolled tripod -> floor roll cancellation keeps shift ~0 cm -> GOOD_LIFT!
+        val rolledClean = runFrontOrRearSquat(shiftTowardLeftMm = 0f, cameraRollDeg = 4.0f)
+        assertEquals(1, rolledClean.reps.size)
+        assertNotNull(rolledClean.reps[0].squatHipShiftCm)
+        assertTrue("4-deg camera roll must be cancelled (< 1.5 cm), got ${rolledClean.reps[0].squatHipShiftCm}",
+            kotlin.math.abs(rolledClean.reps[0].squatHipShiftCm!!) < 1.5f)
+        assertEquals(Verdict.GOOD_LIFT, rolledClean.reps[0].verdict)
+
+        // 5. Symmetric squat with a single-frame 90 mm glitch spike -> suppressed by median-3 + sustained guard!
+        val singleSpike = runFrontOrRearSquat(shiftTowardLeftMm = 0f, singleFrameSpikeMm = -90f)
+        assertEquals(1, singleSpike.reps.size)
+        assertTrue("Single-frame spike must not trigger hip shift (got ${singleSpike.reps[0].squatHipShiftCm})",
+            kotlin.math.abs(singleSpike.reps[0].squatHipShiftCm ?: 0f) < 1.5f)
+        assertEquals(Verdict.GOOD_LIFT, singleSpike.reps[0].verdict)
+
+        // 6. Oblique 3/4 squat (40-deg yaw => |latX| ~ 0.77 < 0.90) -> squatHipShiftCm must be null!
+        val oblique = runFrontOrRearSquat(shiftTowardLeftMm = -50f, yawDeg = 40f)
+        assertEquals(1, oblique.reps.size)
+        assertNull("Oblique 3/4 view must NOT report monocular Z-contaminated hip shift", oblique.reps[0].squatHipShiftCm)
+    }
 }

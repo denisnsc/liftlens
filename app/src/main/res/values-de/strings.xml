@@ -184,6 +184,10 @@
     <string name="report_squat_depth_line">  • Tiefe: %1$s (%2$s)</string>
     <string name="report_squat_ipf_surface_suffix"> | IPF-Oberfläche: %1$s %2$s</string>
     <string name="report_squat_torso_line">  • Max. Oberkörperneigung: %1$d° | Knie: %2$s°</string>
+    <string name="report_squat_hip_shift_line">  • Hüftshift: %1$s %2$s (%3$s)</string>
+    <string name="report_hip_shift_left">links</string>
+    <string name="report_hip_shift_right">rechts</string>
+    <string name="report_hip_shift_balanced">symmetrisch</string>
     <string name="report_bench_pause_line">  • Brustpause: %1$s%2$s | Ellbogen-Lockout: %3$s°</string>
     <string name="report_bench_forearm_line">  • Unterarm-Abweichung: %1$d°%2$s</string>
     <string name="report_bench_jcurve_suffix"> | J-Kurve: %1$s %2$s</string>
@@ -204,6 +208,8 @@
     <string name="fb_squat_torso_lean">Starke Vorlage des Oberkörpers (%1$d°)</string>
     <string name="fb_squat_good_morning">Hüfte steigt schneller als die Schultern aus dem Loch (Good-Morning-Tendenz)</string>
     <string name="fb_squat_lateral_shift">Deutliche seitliche Hantelabweichung (%1$s cm) — auf Symmetrie achten</string>
+    <string name="fb_squat_hip_shift_left">Hüftshift Richtung linkes Bein (%1$s cm) — gleichmäßig über beide Füße drücken</string>
+    <string name="fb_squat_hip_shift_right">Hüftshift Richtung rechtes Bein (%1$s cm) — gleichmäßig über beide Füße drücken</string>
     <string name="fb_squat_symmetrical_bar">Symmetrischer Hantelpfad (%1$s cm Abweichung)</string>
     <string name="fb_squat_forward_drift">Hantel wandert %1$s cm nach vorne — Druck auf Mittelfuß halten</string>
     <string name="fb_squat_vertical_bar">Sauberer vertikaler Hantelpfad (%1$s cm Abweichung)</string>

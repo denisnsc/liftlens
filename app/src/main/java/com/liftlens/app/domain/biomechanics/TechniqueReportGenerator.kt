@@ -7,6 +7,7 @@ import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.Verdict
+import kotlin.math.abs
 
 /**
  * Generates crisp, Telegram-ready technique breakdown text from Android `strings.xml` resources.
@@ -87,6 +88,22 @@ object TechniqueReportGenerator {
                                 "report_squat_torso_line",
                                 it.toInt(),
                                 rep.minKneeAngleDeg?.toInt()?.toString() ?: "-"
+                            )
+                        )
+                    }
+                    rep.squatHipShiftCm?.let { shiftCm ->
+                        val absShift = abs(shiftCm)
+                        val dirKey = when {
+                            absShift < 1.5f -> "report_hip_shift_balanced"
+                            shiftCm > 0f -> "report_hip_shift_left"
+                            else -> "report_hip_shift_right"
+                        }
+                        sb.appendLine(
+                            texts.get(
+                                "report_squat_hip_shift_line",
+                                BiomechanicsCommon.fmt1(absShift),
+                                cmU,
+                                texts.get(dirKey)
                             )
                         )
                     }

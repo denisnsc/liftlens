@@ -206,6 +206,7 @@ data class RepMetrics(
     val maxTorsoLeanDeg: Float? = null,
     val minKneeAngleDeg: Float? = null,
     val hipRiseBeforeShoulders: Boolean = false,
+    val squatHipShiftCm: Float? = null, // signed 3D pelvis lateral shift (cm): + = left leg, - = right leg
     // Bench metrics
     val benchPauseSec: Float? = null,
     val minElbowAngleDeg: Float? = null,

@@ -76,7 +76,8 @@ object LocalAnalysisCli {
         sb.append("  \"reps\": [\n")
         result.reps.forEachIndexed { idx, r ->
             val ipf = r.squatIpfSurfaceDepthCm?.let { fmt(it) } ?: "null"
-            sb.append("    {\"repNumber\":${r.repNumber},\"startFrameIdx\":${r.startFrameIdx},\"turnaroundFrameIdx\":${r.turnaroundFrameIdx},\"endFrameIdx\":${r.endFrameIdx},\"verdict\":\"${r.verdict.name}\",\"squatIpfSurfaceDepthCm\":$ipf,\"used3D\":${r.used3DMetrics}}")
+            val hs = r.squatHipShiftCm?.let { fmt(it) } ?: "null"
+            sb.append("    {\"repNumber\":${r.repNumber},\"startFrameIdx\":${r.startFrameIdx},\"turnaroundFrameIdx\":${r.turnaroundFrameIdx},\"endFrameIdx\":${r.endFrameIdx},\"verdict\":\"${r.verdict.name}\",\"squatIpfSurfaceDepthCm\":$ipf,\"squatHipShiftCm\":$hs,\"used3D\":${r.used3DMetrics}}")
             sb.append(if (idx < result.reps.lastIndex) ",\n" else "\n")
         }
         sb.append("  ],\n")
@@ -201,7 +202,7 @@ object LocalAnalysisCli {
                 sb.append("\"n\":${r.repNumber},\"t0\":${fmt(r.startTimeSec)},\"t1\":${fmt(r.endTimeSec)},")
                 sb.append("\"romCm\":${fmt(r.romCm)},\"pause\":${fmt(r.pauseDurationSec)},\"vel\":${optFmt(r.meanConcentricVelocityMps)},")
                 sb.append("\"driftCm\":${fmt(r.totalHorizontalDriftCm)},\"verdict\":\"${r.verdict.name}\",")
-                sb.append("\"sqDepth\":${optFmt(r.squatDepthDeg)},\"sqIpfCm\":${optFmt(r.squatIpfSurfaceDepthCm)},")
+                sb.append("\"sqDepth\":${optFmt(r.squatDepthDeg)},\"sqIpfCm\":${optFmt(r.squatIpfSurfaceDepthCm)},\"sqHipShift\":${optFmt(r.squatHipShiftCm)},")
                 sb.append("\"bnLock\":${optFmt(r.lockoutElbowAngleDeg)},\"bnFaDev\":${optFmt(r.forearmDeviationDeg)},")
                 sb.append("\"dlHip\":${optFmt(r.lockoutHipAngleDeg)},\"dlKnee\":${optFmt(r.lockoutKneeAngleDeg)},")
                 sb.append("\"issues\":[$issuesJson]")

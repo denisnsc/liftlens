@@ -16,6 +16,7 @@ import com.liftlens.app.domain.model.PoseLandmarks3D
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.Verdict
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -28,6 +29,8 @@ object SquatAnalyzer {
     const val MAX_IN_REP_KNEE_GAP_US = 250_000L
     const val BOTTOM_WINDOW_HALF_US = 300_000L
     const val MIN_OBSERVED_DEPTH_SAMPLES = 2
+    const val HIP_SHIFT_WARN_CM = 3.2f
+    private const val HIP_SHIFT_MIN_FRONT_LAT_X = 0.90f
 
     private data class DepthSample(
         val deg: Float,
@@ -322,6 +325,12 @@ object SquatAnalyzer {
             (maxEarlyAscentLean - bottomTorsoLean) >= 12f
 
         val kneeValue = if (minKneeDeg.isFinite()) minKneeDeg else null
+        val hipShiftCm = compute3DHipShiftCm(
+            seg = seg,
+            poses3d = rawPoses3d.ifEmpty { smoothedPoses3d },
+            cameraView = cameraView
+        )
+        val hipShiftDetected = hipShiftCm != null && abs(hipShiftCm) >= HIP_SHIFT_WARN_CM
         var verdict = Verdict.GOOD_LIFT
 
         if (torsoValid && maxTorsoLean > 52f) {
@@ -332,13 +341,18 @@ object SquatAnalyzer {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
             issues += texts.get("fb_squat_good_morning")
         }
+        if (hipShiftDetected) {
+            if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+            val shiftKey = if (hipShiftCm!! > 0f) "fb_squat_hip_shift_left" else "fb_squat_hip_shift_right"
+            issues += texts.get(shiftKey, BiomechanicsCommon.fmt1(abs(hipShiftCm)))
+        }
 
         when (cameraView) {
             CameraView.FRONT -> {
                 if (common.totalDriftCm > 9.5f) {
                     if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
                     issues += texts.get("fb_squat_lateral_shift", BiomechanicsCommon.fmt1(common.totalDriftCm))
-                } else if (common.totalDriftCm in 0.1f..6.0f) {
+                } else if (!hipShiftDetected && common.totalDriftCm in 0.1f..6.0f) {
                     highlights += texts.get("fb_squat_symmetrical_bar", BiomechanicsCommon.fmt1(common.totalDriftCm))
                 }
             }
@@ -402,12 +416,119 @@ object SquatAnalyzer {
             maxTorsoLeanDeg = if (torsoValid && maxTorsoLean > 0f) maxTorsoLean else null,
             minKneeAngleDeg = kneeValue,
             hipRiseBeforeShoulders = hipRiseBeforeShoulders,
+            squatHipShiftCm = hipShiftCm,
             verdict = verdict,
             issues = issues,
             highlights = highlights,
             used3DMetrics = used3D || has3DTorso,
             occludedWarning = occluded3D || occludedBottomFrames > totalBottom3dFrames / 2
         )
+    }
+
+    /**
+     * Measures signed 3D lateral pelvis shift (`midHip` relative to `midAnkle`) along the lifter's
+     * anatomical right-to-left axis during a front or rear squat, in centimeters:
+     * - Positive (`+cm`): pelvis shifts toward the lifter's anatomical LEFT leg.
+     * - Negative (`-cm`): pelvis shifts toward the lifter's anatomical RIGHT leg.
+     *
+     * Strictly gated to `CameraView.FRONT` (which covers both front and rear views) AND
+     * `|avgLatX| >= 0.90` (camera within ~25° of straight front/rear) so monocular depth noise
+     * along camera Z on oblique/profile views can never produce phantom hip shifts.
+     * Compensates mild camera roll using the planted floor ankle line and requires a sustained
+     * (>= 2 frame) smoothed shift relative to the standing start of the rep.
+     */
+    internal fun compute3DHipShiftCm(
+        seg: RepSegmenter.RawRepSegment,
+        poses3d: List<PoseLandmarks3D?>,
+        cameraView: CameraView
+    ): Float? {
+        if (cameraView != CameraView.FRONT || poses3d.isEmpty()) return null
+
+        data class Sample(
+            val dxMm: Float,
+            val dyMm: Float,
+            val dzMm: Float
+        )
+
+        val samples = mutableListOf<Sample>()
+        val ankleSlopes = mutableListOf<Float>()
+        var sumLatX = 0f
+        var sumLatZ = 0f
+        var latCount = 0
+
+        val start = seg.startIdx.coerceIn(0, poses3d.lastIndex)
+        val end = seg.endIdx.coerceIn(start, poses3d.lastIndex)
+        for (i in start..end) {
+            val p3 = poses3d[i] ?: continue
+            val lh = p3.leftHip?.takeIf { it.isReliable() } ?: continue
+            val rh = p3.rightHip?.takeIf { it.isReliable() } ?: continue
+            val la = p3.leftAnkle?.takeIf { it.isReliable() } ?: continue
+            val ra = p3.rightAnkle?.takeIf { it.isReliable() } ?: continue
+
+            var lx = lh.xMm - rh.xMm
+            var lz = lh.zMm - rh.zMm
+            val ls = p3.leftShoulder?.takeIf { it.isReliable() }
+            val rs = p3.rightShoulder?.takeIf { it.isReliable() }
+            if (ls != null && rs != null) {
+                lx += (ls.xMm - rs.xMm) * 0.5f
+                lz += (ls.zMm - rs.zMm) * 0.5f
+            }
+            val len = hypot(lx, lz)
+            if (len < 20f) continue
+            sumLatX += lx / len
+            sumLatZ += lz / len
+            latCount++
+
+            val ankleDx = la.xMm - ra.xMm
+            if (abs(ankleDx) > 100f) {
+                ankleSlopes += (la.yMm - ra.yMm) / ankleDx
+            }
+
+            val midHip = Geometry3DUtils.midpoint(lh, rh)
+            val midAnkle = Geometry3DUtils.midpoint(la, ra)
+            samples += Sample(
+                dxMm = midHip.xMm - midAnkle.xMm,
+                dyMm = midHip.yMm - midAnkle.yMm,
+                dzMm = midHip.zMm - midAnkle.zMm
+            )
+        }
+
+        if (samples.size < 5 || latCount < 5) return null
+        val avgLen = hypot(sumLatX, sumLatZ)
+        if (avgLen < 1e-3f) return null
+        val avgLatX = sumLatX / avgLen
+        val avgLatZ = sumLatZ / avgLen
+        if (abs(avgLatX) < HIP_SHIFT_MIN_FRONT_LAT_X) return null
+
+        val rollSlope = if (ankleSlopes.size >= 3) {
+            ankleSlopes.sort()
+            ankleSlopes[ankleSlopes.size / 2].coerceIn(-0.18f, 0.18f)
+        } else 0f
+        val invRollNorm = 1f / hypot(1f, rollSlope)
+
+        val latCm = samples.map { s ->
+            val dxLevelMm = (s.dxMm + rollSlope * s.dyMm) * invRollNorm
+            (dxLevelMm * avgLatX + s.dzMm * avgLatZ) / 10f
+        }
+
+        val standCount = min(3, latCm.size)
+        val baselineCm = latCm.subList(0, standCount).sorted()[standCount / 2]
+        val smoothedDelta = SignalSmoothing.movingMedian3(latCm.map { it - baselineCm })
+
+        val activeStart = if (smoothedDelta.size >= 6) 1 else 0
+        val activeEnd = if (smoothedDelta.size >= 6) smoothedDelta.lastIndex - 1 else smoothedDelta.lastIndex
+        val active = smoothedDelta.subList(activeStart, activeEnd + 1)
+        if (active.isEmpty()) return null
+
+        val peak = active.maxByOrNull { abs(it) } ?: return null
+        val dirSign = if (peak >= 0f) 1f else -1f
+        val sameSideMags = active.filter { it * dirSign > 0f }.map { abs(it) }.sortedDescending()
+        val sustainedMag = when {
+            sameSideMags.size >= 2 -> sameSideMags[1]
+            sameSideMags.size == 1 -> sameSideMags[0]
+            else -> 0f
+        }
+        return dirSign * sustainedMag
     }
 
     private fun compute3DDepthDeg(pose3d: PoseLandmarks3D, activeSide: BodySide): Float? {

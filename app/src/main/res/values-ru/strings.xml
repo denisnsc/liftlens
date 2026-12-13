@@ -184,6 +184,10 @@
     <string name="report_squat_depth_line">  • Глубина: %1$s (%2$s)</string>
     <string name="report_squat_ipf_surface_suffix"> | Поверхность IPF: %1$s %2$s</string>
     <string name="report_squat_torso_line">  • Макс. наклон корпуса: %1$d° | Колено: %2$s°</string>
+    <string name="report_squat_hip_shift_line">  • Смещение таза: %1$s %2$s (%3$s)</string>
+    <string name="report_hip_shift_left">влево</string>
+    <string name="report_hip_shift_right">вправо</string>
+    <string name="report_hip_shift_balanced">ровно</string>
     <string name="report_bench_pause_line">  • Пауза на груди: %1$s%2$s | Локаут локтей: %3$s°</string>
     <string name="report_bench_forearm_line">  • Отклонение предплечья: %1$d°%2$s</string>
     <string name="report_bench_jcurve_suffix"> | J-траектория: %1$s %2$s</string>
@@ -204,6 +208,8 @@
     <string name="fb_squat_torso_lean">Сильный наклон корпуса вперёд (%1$d°)</string>
     <string name="fb_squat_good_morning">Таз уходит вверх быстрее плеч на выходе из нижней точки («клёвок»)</string>
     <string name="fb_squat_lateral_shift">Заметное боковое смещение грифа (%1$s см) — контролируй симметрию</string>
+    <string name="fb_squat_hip_shift_left">Смещение таза к левой ноге (%1$s см) — дави равномерно обеими стопами</string>
+    <string name="fb_squat_hip_shift_right">Смещение таза к правой ноге (%1$s см) — дави равномерно обеими стопами</string>
     <string name="fb_squat_symmetrical_bar">Ровное симметричное движение грифа (разброс %1$s см)</string>
     <string name="fb_squat_forward_drift">Смещение грифа вперёд на %1$s см — держи центр тяжести на середине стопы</string>
     <string name="fb_squat_vertical_bar">Ровная вертикальная траектория грифа (разброс %1$s см)</string>

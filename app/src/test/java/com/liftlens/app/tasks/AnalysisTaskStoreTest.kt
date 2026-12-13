@@ -48,6 +48,7 @@ class AnalysisTaskStoreTest {
             maxTorsoLeanDeg = 37.5f,
             minKneeAngleDeg = 72.0f,
             hipRiseBeforeShoulders = false,
+            squatHipShiftCm = -4.2f,
             benchPauseSec = null,
             minElbowAngleDeg = null,
             forearmDeviationDeg = null,
