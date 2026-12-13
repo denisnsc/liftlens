@@ -92,6 +92,11 @@ object PoseFrameExtractor {
             .setDetectorMode(AccuratePoseDetectorOptions.STREAM_MODE)
             .build()
         val poseDetector = PoseDetection.getClient(poseOptions)
+        val roiFallbackDetector = PoseDetection.getClient(
+            AccuratePoseDetectorOptions.Builder()
+                .setDetectorMode(AccuratePoseDetectorOptions.SINGLE_IMAGE_MODE)
+                .build()
+        )
 
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
@@ -130,6 +135,8 @@ object PoseFrameExtractor {
             var outputDone = false
             var lastAnalyzedTs = -1L
             var previousBar: Point2D? = null
+            var lockedSubjectX: Float? = null
+            var lockedFrameCount = 0
 
             while (!outputDone) {
                 coroutineContext.ensureActive()
@@ -188,12 +195,51 @@ object PoseFrameExtractor {
 
                                 // Pass an immutable snapshot to ML Kit so STREAM_MODE never reads mutated memory
                                 val frameBitmap = reusableBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                                val mlPose = try {
-                                    poseDetector.process(InputImage.fromBitmap(frameBitmap, 0)).await()
+                                var landmarks = try {
+                                    val mlPose = poseDetector.process(InputImage.fromBitmap(frameBitmap, 0)).await()
+                                    convertPose(mlPose, analysisW.toFloat(), analysisH.toFloat())
                                 } finally {
                                     frameBitmap.recycle()
                                 }
-                                val landmarks = convertPose(mlPose, analysisW.toFloat(), analysisH.toFloat())
+
+                                // Spotter-guard: if single-pose suddenly jumped > 0.22 horizontally away from
+                                // the locked primary lifter, re-detect inside a padded ROI around the lifter.
+                                val detCenterX = torsoCenterX(landmarks)
+                                val anchorX = lockedSubjectX
+                                if (anchorX != null && lockedFrameCount >= 4 &&
+                                    (detCenterX == null || abs(detCenterX - anchorX) > 0.22f)
+                                ) {
+                                    val roiHalfW = (analysisW * 0.34f).toInt().coerceAtLeast(64)
+                                    val cxPx = (anchorX * analysisW).toInt()
+                                    val rx0 = (cxPx - roiHalfW).coerceIn(0, (analysisW - 128).coerceAtLeast(0))
+                                    val rx1 = (cxPx + roiHalfW).coerceIn((rx0 + 128).coerceAtMost(analysisW), analysisW)
+                                    val rw = rx1 - rx0
+                                    if (rw >= 120) {
+                                        val crop = Bitmap.createBitmap(reusableBitmap, rx0, 0, rw, analysisH)
+                                        val roiLandmarks = try {
+                                            val roiPose = roiFallbackDetector.process(InputImage.fromBitmap(crop, 0)).await()
+                                            convertPoseFromRoi(roiPose, rx0.toFloat(), rw.toFloat(), analysisW.toFloat(), analysisH.toFloat())
+                                        } finally {
+                                            crop.recycle()
+                                        }
+                                        val roiCx = torsoCenterX(roiLandmarks)
+                                        if (roiCx != null && abs(roiCx - anchorX) <= 0.22f) {
+                                            landmarks = roiLandmarks
+                                        }
+                                    }
+                                }
+
+                                // Update running subject lock when detection is consistent
+                                val finalCx = torsoCenterX(landmarks)
+                                if (finalCx != null) {
+                                    if (lockedSubjectX == null) {
+                                        lockedSubjectX = finalCx
+                                        lockedFrameCount = 1
+                                    } else if (abs(finalCx - lockedSubjectX!!) <= 0.22f) {
+                                        lockedSubjectX = lockedSubjectX!! * 0.88f + finalCx * 0.12f
+                                        lockedFrameCount++
+                                    }
+                                }
 
                                 // Only run visual plate refinement when lift type is explicitly known;
                                 // for AUTO mode let PowerliftingAnalyzer derive the exact lift- & view-aware anchor.
@@ -239,7 +285,57 @@ object PoseFrameExtractor {
             runCatching { decoderSurface?.release() }
             runCatching { eglContext?.release() }
             runCatching { poseDetector.close() }
+            runCatching { roiFallbackDetector.close() }
         }
+    }
+
+    private fun torsoCenterX(pose: PoseLandmarks?): Float? {
+        if (pose == null) return null
+        val pts = listOfNotNull(pose.leftShoulder, pose.rightShoulder, pose.leftHip, pose.rightHip)
+        if (pts.isEmpty()) return null
+        var sum = 0f
+        for (p in pts) sum += p.x
+        return sum / pts.size
+    }
+
+    private fun convertPoseFromRoi(
+        pose: Pose,
+        roiX0: Float,
+        roiW: Float,
+        fullW: Float,
+        fullH: Float
+    ): PoseLandmarks? {
+        fun lm(type: Int): Point2D? {
+            val landmark = pose.getPoseLandmark(type) ?: return null
+            if (landmark.inFrameLikelihood < MIN_LANDMARK_CONFIDENCE) return null
+            val nx = ((roiX0 + landmark.position.x.coerceIn(0f, roiW)) / fullW).coerceIn(0f, 1f)
+            val ny = (landmark.position.y / fullH).coerceIn(0f, 1f)
+            return Point2D(nx, ny, landmark.inFrameLikelihood)
+        }
+        val ls = lm(PoseLandmark.LEFT_SHOULDER)
+        val rs = lm(PoseLandmark.RIGHT_SHOULDER)
+        val lh = lm(PoseLandmark.LEFT_HIP)
+        val rh = lm(PoseLandmark.RIGHT_HIP)
+        if (ls == null && rs == null && lh == null && rh == null) return null
+        return PoseLandmarks(
+            nose = lm(PoseLandmark.NOSE),
+            leftShoulder = ls,
+            rightShoulder = rs,
+            leftElbow = lm(PoseLandmark.LEFT_ELBOW),
+            rightElbow = lm(PoseLandmark.RIGHT_ELBOW),
+            leftWrist = lm(PoseLandmark.LEFT_WRIST),
+            rightWrist = lm(PoseLandmark.RIGHT_WRIST),
+            leftHip = lh,
+            rightHip = rh,
+            leftKnee = lm(PoseLandmark.LEFT_KNEE),
+            rightKnee = lm(PoseLandmark.RIGHT_KNEE),
+            leftAnkle = lm(PoseLandmark.LEFT_ANKLE),
+            rightAnkle = lm(PoseLandmark.RIGHT_ANKLE),
+            leftHeel = lm(PoseLandmark.LEFT_HEEL),
+            rightHeel = lm(PoseLandmark.RIGHT_HEEL),
+            leftFootIndex = lm(PoseLandmark.LEFT_FOOT_INDEX),
+            rightFootIndex = lm(PoseLandmark.RIGHT_FOOT_INDEX)
+        )
     }
 
     private fun pickSide(pose: PoseLandmarks?): BodySide {

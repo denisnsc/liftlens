@@ -159,10 +159,23 @@ object TechniqueReportGenerator {
                 }
             }
 
+            val speedPart = if (rep.meanConcentricVelocityMps != null && rep.peakConcentricVelocityMps != null) {
+                when (lang) {
+                    AppLanguage.EN -> "Speed: ~${fmt2(rep.meanConcentricVelocityMps)} $mpsU (peak ${fmt2(rep.peakConcentricVelocityMps)})"
+                    AppLanguage.DE -> "Tempo: ~${fmt2(rep.meanConcentricVelocityMps)} $mpsU (Peak ${fmt2(rep.peakConcentricVelocityMps)})"
+                    AppLanguage.RU -> "Скорость: ~${fmt2(rep.meanConcentricVelocityMps)} $mpsU (пик ${fmt2(rep.peakConcentricVelocityMps)})"
+                }
+            } else {
+                when (lang) {
+                    AppLanguage.EN -> "Speed: n/a"
+                    AppLanguage.DE -> "Tempo: k. A."
+                    AppLanguage.RU -> "Скорость: н/д"
+                }
+            }
             val barPathLine = when (lang) {
-                AppLanguage.EN -> "  • Bar path: ${fmt1(rep.totalHorizontalDriftCm)} $cmU drift | Speed: ~${fmt2(rep.meanConcentricVelocityMps)} $mpsU (peak ${fmt2(rep.peakConcentricVelocityMps)})"
-                AppLanguage.DE -> "  • Hantelpfad: ${fmt1(rep.totalHorizontalDriftCm)} $cmU Abweichung | Tempo: ~${fmt2(rep.meanConcentricVelocityMps)} $mpsU (Peak ${fmt2(rep.peakConcentricVelocityMps)})"
-                AppLanguage.RU -> "  • Траектория: разброс ${fmt1(rep.totalHorizontalDriftCm)} $cmU | Скорость: ~${fmt2(rep.meanConcentricVelocityMps)} $mpsU (пик ${fmt2(rep.peakConcentricVelocityMps)})"
+                AppLanguage.EN -> "  • Bar path: ${fmt1(rep.totalHorizontalDriftCm)} $cmU drift | $speedPart"
+                AppLanguage.DE -> "  • Hantelpfad: ${fmt1(rep.totalHorizontalDriftCm)} $cmU Abweichung | $speedPart"
+                AppLanguage.RU -> "  • Траектория: разброс ${fmt1(rep.totalHorizontalDriftCm)} $cmU | $speedPart"
             }
             sb.appendLine(barPathLine)
 

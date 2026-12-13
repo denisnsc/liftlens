@@ -924,7 +924,7 @@ private fun RepBreakdownCard(
                 )
                 MetricTile(
                     label = AppStrings.tileSpeed(lang),
-                    value = "${fmt2(rep.meanConcentricVelocityMps)} $mpsU",
+                    value = rep.meanConcentricVelocityMps?.let { "${fmt2(it)} $mpsU" } ?: "—",
                     accent = AccentOrange,
                     modifier = Modifier.weight(1f)
                 )
@@ -965,6 +965,7 @@ private fun verdictColor(verdict: Verdict): Color = when (verdict) {
     Verdict.GOOD_LIFT -> VerdictGreen
     Verdict.BORDERLINE -> VerdictYellow
     Verdict.NO_LIFT -> VerdictRed
+    Verdict.INSUFFICIENT_DATA -> TextSecondary
 }
 
 private fun fmt1(v: Float): String = String.format(Locale.US, "%.1f", v)

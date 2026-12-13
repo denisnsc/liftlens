@@ -11,6 +11,12 @@ enum class BodySide {
     LEFT, RIGHT
 }
 
+enum class CameraView {
+    PROFILE,
+    OBLIQUE_3Q,
+    FRONT
+}
+
 enum class MovementPhase(val labelRu: String) {
     IDLE("Подготовка"),
     ECCENTRIC("Опускание"),
@@ -22,7 +28,8 @@ enum class MovementPhase(val labelRu: String) {
 enum class Verdict(val titleRu: String, val emoji: String) {
     GOOD_LIFT("Зачёт", "✅"),
     BORDERLINE("На грани / замечания", "⚠️"),
-    NO_LIFT("Незачёт", "❌")
+    NO_LIFT("Незачёт", "❌"),
+    INSUFFICIENT_DATA("Недостаточно данных", "❓")
 }
 
 /**
@@ -75,7 +82,7 @@ data class AnalyzedFrame(
     val barPoint: Point2D?,
     val phase: MovementPhase,
     val repNumber: Int?,
-    val velocityMps: Float,
+    val velocityMps: Float?,
     val primaryAngleDeg: Float?,
     val secondaryAngleDeg: Float?,
     val kneeAngleDeg: Float?,
@@ -93,8 +100,8 @@ data class RepMetrics(
     val eccentricDurationSec: Float,
     val pauseDurationSec: Float,
     val concentricDurationSec: Float,
-    val peakConcentricVelocityMps: Float,
-    val meanConcentricVelocityMps: Float,
+    val peakConcentricVelocityMps: Float?,
+    val meanConcentricVelocityMps: Float?,
     val romCm: Float,
     val maxForwardDriftCm: Float,
     val maxBackwardDriftCm: Float,
@@ -137,6 +144,7 @@ data class SetAnalysisResult(
     val detectedLift: LiftType,
     val facingRight: Boolean,
     val activeSide: BodySide,
+    val cameraView: CameraView = CameraView.PROFILE,
     val videoWidth: Int,
     val videoHeight: Int,
     val durationSec: Float,

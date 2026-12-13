@@ -223,32 +223,44 @@ class OverlayRenderer(
             }
         }
 
-        // 2. Active trail start
+        // 2. Only draw active bar trajectory inside an actual rep (no wild IDLE grey lines!)
         val activeRepObj = result.reps.firstOrNull { it.repNumber == activeRep }
-        val trailStart = activeRepObj?.startFrameIdx ?: (currentIdx - 45).coerceAtLeast(0)
+        if (activeRepObj != null) {
+            val trailStart = activeRepObj.startFrameIdx
 
-        // Vertical plumb line from rep start bar X
-        val startPt = activeRepObj?.let { frames.getOrNull(it.startFrameIdx)?.barPoint }
-        if (startPt != null) {
-            val rx = startPt.x * width
-            val topY = (startPt.y * height - height * 0.12f).coerceAtLeast(height * 0.12f)
-            val botY = (startPt.y * height + height * 0.45f).coerceAtMost(height * 0.88f)
-            canvas.drawLine(rx, topY, rx, botY, plumbLinePaint)
-        }
-
-        // 3. Phase-colored glowing bar trajectory up to currentIdx
-        var prevPt: Point2D? = null
-        for (i in trailStart..currentIdx) {
-            val f = frames[i]
-            val pt = f.barPoint ?: continue
-            if (prevPt != null) {
-                val color = phaseColor(f.phase)
-                barGlowPaint.color = Color.argb(95, Color.red(color), Color.green(color), Color.blue(color))
-                barCorePaint.color = color
-                canvas.drawLine(prevPt.x * width, prevPt.y * height, pt.x * width, pt.y * height, barGlowPaint)
-                canvas.drawLine(prevPt.x * width, prevPt.y * height, pt.x * width, pt.y * height, barCorePaint)
+            // Vertical plumb line from rep start bar X
+            val startPt = frames.getOrNull(trailStart)?.barPoint
+            if (startPt != null) {
+                val rx = startPt.x * width
+                val topY = (startPt.y * height - height * 0.12f).coerceAtLeast(height * 0.12f)
+                val botY = (startPt.y * height + height * 0.45f).coerceAtMost(height * 0.88f)
+                canvas.drawLine(rx, topY, rx, botY, plumbLinePaint)
             }
-            prevPt = pt
+
+            // 3. Phase-colored glowing bar trajectory up to currentIdx (break across jumps or dropouts)
+            var prevPt: Point2D? = null
+            var prevTs = -1L
+            for (i in trailStart..currentIdx) {
+                val f = frames[i]
+                val pt = f.barPoint
+                if (pt == null) {
+                    prevPt = null
+                    continue
+                }
+                if (prevPt != null && prevTs >= 0L) {
+                    val jump = kotlin.math.hypot(pt.x - prevPt.x, pt.y - prevPt.y)
+                    val dtUs = f.timestampUs - prevTs
+                    if (jump <= 0.09f && dtUs in 0L..250_000L) {
+                        val color = phaseColor(f.phase)
+                        barGlowPaint.color = Color.argb(95, Color.red(color), Color.green(color), Color.blue(color))
+                        barCorePaint.color = color
+                        canvas.drawLine(prevPt.x * width, prevPt.y * height, pt.x * width, pt.y * height, barGlowPaint)
+                        canvas.drawLine(prevPt.x * width, prevPt.y * height, pt.x * width, pt.y * height, barCorePaint)
+                    }
+                }
+                prevPt = pt
+                prevTs = f.timestampUs
+            }
         }
 
         // 4. Current bar reticle + live speed tag next to bar
@@ -263,9 +275,9 @@ class OverlayRenderer(
             canvas.drawCircle(bx, by, 9.5f * scale, badgeFillPaint)
             canvas.drawCircle(bx, by, 9.5f * scale, jointStrokePaint)
 
-            val speedAbs = abs(currentFrame.velocityMps)
-            if (speedAbs >= 0.06f) {
-                val speedTag = String.format(Locale.US, "%.2f %s", speedAbs, AppStrings.unitMps(config.language))
+            val vel = currentFrame.velocityMps
+            if (vel != null && abs(vel) >= 0.06f) {
+                val speedTag = String.format(Locale.US, "%.2f %s", abs(vel), AppStrings.unitMps(config.language))
                 drawPill(
                     canvas = canvas,
                     cx = bx + 68f * scale,
@@ -508,7 +520,9 @@ class OverlayRenderer(
         )
 
         // Right side: ALWAYS display live bar velocity & drift (never hidden by verdict badge!)
-        val velStr = String.format(Locale.US, "%.2f %s", abs(frame.velocityMps), AppStrings.unitMps(lang))
+        val velStr = frame.velocityMps?.let {
+            String.format(Locale.US, "%.2f %s", abs(it), AppStrings.unitMps(lang))
+        } ?: "—"
         val velW = velocityValuePaint.measureText(velStr)
         canvas.drawText(
             velStr,
@@ -533,8 +547,9 @@ class OverlayRenderer(
                 Verdict.GOOD_LIFT -> Color.argb(235, 22, 163, 74)
                 Verdict.BORDERLINE -> Color.argb(235, 202, 138, 4)
                 Verdict.NO_LIFT -> Color.argb(235, 220, 38, 38)
+                Verdict.INSUFFICIENT_DATA -> Color.argb(235, 100, 116, 139)
             }
-            val bw = 170f * scale
+            val bw = 178f * scale
             val bh = 42f * scale
             val bx = topRect.right - bw
             val by = topRect.bottom + 10f * scale
@@ -560,7 +575,9 @@ class OverlayRenderer(
             LiftType.BENCH -> {
                 val e = frame.primaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
                 val f = frame.secondaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
-                val v = String.format(Locale.US, "%.2f %s", abs(frame.velocityMps), AppStrings.unitMps(lang))
+                val v = frame.velocityMps?.let {
+                    String.format(Locale.US, "%.2f %s", abs(it), AppStrings.unitMps(lang))
+                } ?: "—"
                 AppStrings.hudBottomBench(e, f, v, lang)
             }
             LiftType.DEADLIFT -> {

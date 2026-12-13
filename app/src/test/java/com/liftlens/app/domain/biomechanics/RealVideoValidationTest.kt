@@ -27,8 +27,10 @@ class RealVideoValidationTest {
         val cases = listOf(
             Triple("squat_side.json", LiftType.SQUAT, "Squat Side"),
             Triple("squat_front.json", LiftType.SQUAT, "Squat Front"),
+            Triple("bad01_squat_3q.json", LiftType.SQUAT, "Bad01 Ivan 3/4 Squat"),
             Triple("bench_front.json", LiftType.BENCH, "Bench Front"),
             Triple("bench_side.json", LiftType.BENCH, "Bench Side"),
+            Triple("bad01_bench_spotter.json", LiftType.BENCH, "Bad01 Bench With Spotter"),
             Triple("deadlift_side.json", LiftType.DEADLIFT, "Deadlift Side")
         )
 
@@ -50,7 +52,7 @@ class RealVideoValidationTest {
 
             println("==========================================")
             println("CASE: $label ($fileName) | ${trace.width}x${trace.height} | frames=${trace.frames.size}")
-            println("AUTO-DETECTED: ${autoRes.detectedLift} (expected $expectedLift) | activeSide=${autoRes.activeSide} facingRight=${autoRes.facingRight}")
+            println("AUTO-DETECTED: ${autoRes.detectedLift} (expected $expectedLift) | view=${autoRes.cameraView} activeSide=${autoRes.activeSide} facingRight=${autoRes.facingRight}")
             println("AUTO REPS: ${autoRes.reps.size} | FORCED REPS: ${forcedRes.reps.size}")
             println("--- FORCED REPORT ---")
             println(forcedRes.reportText)
@@ -59,7 +61,7 @@ class RealVideoValidationTest {
             if (autoRes.detectedLift != expectedLift) {
                 failures += "Auto-classification failed for $label: expected $expectedLift got ${autoRes.detectedLift}"
             }
-            if (forcedRes.reps.isEmpty() && fileName != "bench_side.json") {
+            if (forcedRes.reps.isEmpty() && fileName != "bench_side.json" && fileName != "bad01_bench_spotter.json") {
                 failures += "Expected at least 1 rep for $label, got 0"
             }
         }

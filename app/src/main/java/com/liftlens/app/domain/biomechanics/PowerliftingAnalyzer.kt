@@ -4,6 +4,7 @@ import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AnalyzedFrame
 import com.liftlens.app.domain.model.AppLanguage
 import com.liftlens.app.domain.model.BodySide
+import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.MovementPhase
 import com.liftlens.app.domain.model.Point2D
@@ -14,6 +15,7 @@ import com.liftlens.app.domain.model.SetAnalysisResult
 import com.liftlens.app.domain.model.Verdict
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -21,8 +23,21 @@ import kotlin.math.min
  * Core offline powerlifting biomechanics analyzer for Squat, Bench Press, and Deadlift.
  * Supports single-rep and multi-rep videos across profile, 3/4, and front camera angles,
  * with localized EN / DE / RU technique feedback.
+ *
+ * Key timing windows & tolerances:
+ * - Bar gap interpolation: <= 200ms (timestamp-bounded; longer dropouts remain invalid).
+ * - Velocity differentiation span: <= 350ms contiguous valid window (no spikes after reacquisition).
+ * - In-rep knee interpolation: <= 250ms strictly inside [rep.startIdx..rep.endIdx], same side only.
+ * - Squat bottom window: +/- 300ms around turnaround, requiring >= 2 directly observed hip-knee
+ *   pairs and 3-sample moving median filtering to reject isolated single-frame outliers.
  */
 object PowerliftingAnalyzer {
+
+    const val MAX_BAR_GAP_US = 200_000L
+    const val MAX_VEL_WINDOW_US = 350_000L
+    const val MAX_IN_REP_KNEE_GAP_US = 250_000L
+    const val SQUAT_BOTTOM_WINDOW_HALF_US = 300_000L
+    const val MIN_OBSERVED_DEPTH_SAMPLES = 2
 
     fun analyze(
         rawFrames: List<RawFrameData>,
@@ -45,13 +60,14 @@ object PowerliftingAnalyzer {
                 detectedLift = if (config.selectedLift == LiftType.AUTO) LiftType.SQUAT else config.selectedLift,
                 facingRight = true,
                 activeSide = BodySide.RIGHT,
+                cameraView = CameraView.PROFILE,
                 videoWidth = safeWidth,
                 videoHeight = safeHeight,
                 durationSec = 0f,
                 cmPerNormY = config.lifterHeightCm / 0.72f,
                 frames = emptyList(),
                 reps = emptyList(),
-                overallVerdict = Verdict.BORDERLINE,
+                overallVerdict = Verdict.INSUFFICIENT_DATA,
                 reportText = emptyMsg
             )
         }
@@ -60,16 +76,24 @@ object PowerliftingAnalyzer {
         val timestampsUs = LongArray(n) { rawFrames[it].timestampUs }
         val durationSec = ((timestampsUs.last() - timestampsUs.first()).coerceAtLeast(0L)) / 1_000_000f
 
-        val smoothedPoses = SignalSmoothing.smoothPoseSequence(
-            rawFrames.map { it.pose },
+        // 1. Center-weighted subject lock: reject stray frames where single-pose jumped onto a spotter
+        val rawPoses = rawFrames.map { it.pose }
+        val subjectPoses = filterSubjectOutliers(rawPoses)
+
+        // 2. Smooth poses using a short timestamp-bounded gap limit (never bridges across reps)
+        val smoothedPoses = SignalSmoothing.smoothPoseSequenceByTime(
+            poses = subjectPoses,
+            timestampsUs = timestampsUs,
             radius = 2,
-            maxGapFrames = 24
+            maxGapUs = 220_000L
         )
 
+        // 3. Orientation & Lift classification
         val orientation = LiftClassifier.detectOrientation(smoothedPoses, aspectRatio)
         val activeSide = orientation.activeSide
         val facingRight = orientation.facingRight
-        val isFrontView = orientation.isFrontView
+        val cameraView = orientation.cameraView
+        val isFrontOrOblique = cameraView != CameraView.PROFILE
 
         val detectedLift = if (config.selectedLift == LiftType.AUTO) {
             LiftClassifier.classifyLift(smoothedPoses, activeSide, aspectRatio)
@@ -80,43 +104,60 @@ object PowerliftingAnalyzer {
         val cmPerNormY = estimateCmPerNormY(smoothedPoses, activeSide, aspectRatio, config.lifterHeightCm)
         val calibratedFemurNormY = (config.lifterHeightCm * 0.245f) / cmPerNormY
 
-        // 4. Build smoothed bar trajectory (pose anchor + tightly gated visual refinement if close)
+        // 4. Build bar trajectory with timestamp-bounded gap interpolation (no hold-last-value distortion)
         val rawBarPoints = List(n) { i ->
-            val poseAnchor = deriveBarAnchor(smoothedPoses[i], detectedLift, activeSide, isFrontView)
-            val refined = rawFrames[i].refinedBarPoint
-            if (refined != null && poseAnchor != null && !isFrontView) {
+            val poseAnchor = deriveBarAnchor(subjectPoses[i], detectedLift, activeSide, isFrontOrOblique)
+            val refined = if (subjectPoses[i] != null) rawFrames[i].refinedBarPoint else null
+            if (refined != null && poseAnchor != null && cameraView == CameraView.PROFILE) {
                 val dist = GeometryUtils.distanceNormY(refined, poseAnchor, aspectRatio)
                 if (dist <= 0.045f) refined else poseAnchor
             } else {
                 poseAnchor ?: refined
             }
         }
-        val smoothedBarPoints = SignalSmoothing.smoothPoints(rawBarPoints, radius = 2, maxGapFrames = 18)
+        val smoothedBarPoints = SignalSmoothing.smoothPointsByTime(
+            points = rawBarPoints,
+            timestampsUs = timestampsUs,
+            radius = 2,
+            maxGapUs = MAX_BAR_GAP_US
+        )
 
-        val barX = FloatArray(n)
-        val barY = FloatArray(n)
+        val barX = FloatArray(n) { Float.NaN }
+        val barY = FloatArray(n) { Float.NaN }
         val validMask = BooleanArray(n)
-        var lastValidX = 0.5f
-        var lastValidY = 0.5f
         for (i in 0 until n) {
             val pt = smoothedBarPoints[i]
-            if (pt != null) {
+            if (pt != null && pt.x.isFinite() && pt.y.isFinite()) {
                 barX[i] = pt.x
                 barY[i] = pt.y
                 validMask[i] = true
-                lastValidX = pt.x
-                lastValidY = pt.y
-            } else {
-                barX[i] = lastValidX
-                barY[i] = lastValidY
-                validMask[i] = false
             }
         }
-        val smoothBarY = SignalSmoothing.smoothFloatSeries(barY, radius = 2)
-        val velocityMps = SignalSmoothing.computeUpwardVelocity(smoothBarY, timestampsUs, cmPerNormY)
 
+        val smoothBarYSeries = SignalSmoothing.smoothFloatSeriesWithValidity(
+            values = barY,
+            validMask = validMask,
+            timestampsUs = timestampsUs,
+            radius = 2,
+            maxNeighborSpanUs = MAX_BAR_GAP_US
+        )
+
+        // 5. Compute validity-preserving vertical velocity (m/s, NaN across long gaps)
+        val velSeries = SignalSmoothing.computeUpwardVelocityWithValidity(
+            ySeries = smoothBarYSeries.values,
+            validMask = smoothBarYSeries.valid,
+            timestampsUs = timestampsUs,
+            cmPerNormY = cmPerNormY,
+            maxWindowUs = MAX_VEL_WINDOW_US
+        )
+
+        // Prepare finite arrays for RepSegmenter (RepSegmenter strictly guards every access with validMask)
+        val segBarY = FloatArray(n) { i -> if (smoothBarYSeries.valid[i]) smoothBarYSeries.values[i] else 0f }
+        val segBarX = FloatArray(n) { i -> if (validMask[i]) barX[i] else 0.5f }
+
+        // 6. Segment multi-rep set
         val minRomCm = when (detectedLift) {
-            LiftType.BENCH -> 16f
+            LiftType.BENCH -> 15f
             LiftType.SQUAT -> 26f
             LiftType.DEADLIFT -> 24f
             LiftType.AUTO -> 24f
@@ -125,10 +166,10 @@ object PowerliftingAnalyzer {
         val maxHorizSpanNormY = (38f / cmPerNormY).coerceIn(0.08f, 0.25f)
         val rawSegments = RepSegmenter.segmentReps(
             liftType = detectedLift,
-            barY = smoothBarY,
-            barX = barX,
+            barY = segBarY,
+            barX = segBarX,
             timestampsUs = timestampsUs,
-            validMask = validMask,
+            validMask = smoothBarYSeries.valid,
             minRomNormY = minRomNormY,
             maxHorizSpanNormY = maxHorizSpanNormY,
             aspectRatio = aspectRatio
@@ -158,13 +199,14 @@ object PowerliftingAnalyzer {
             val repMetrics = analyzeSingleRep(
                 liftType = detectedLift,
                 seg = numberedSeg,
-                poses = smoothedPoses,
+                rawSubjectPoses = subjectPoses,
+                smoothedPoses = smoothedPoses,
                 barPoints = smoothedBarPoints,
                 timestampsUs = timestampsUs,
-                velocityMps = velocityMps,
+                velSeries = velSeries,
                 activeSide = activeSide,
                 facingRight = facingRight,
-                isFrontView = isFrontView,
+                cameraView = cameraView,
                 aspectRatio = aspectRatio,
                 cmPerNormY = cmPerNormY,
                 calibratedFemurNormY = calibratedFemurNormY,
@@ -204,7 +246,7 @@ object PowerliftingAnalyzer {
         val analyzedFrames = List(n) { i ->
             val pose = smoothedPoses[i]
             val bar = smoothedBarPoints[i]
-            val angles = computeFrameAngles(pose, detectedLift, activeSide, aspectRatio, calibratedFemurNormY)
+            val angles = computeFrameAngles(pose, detectedLift, activeSide, cameraView, aspectRatio, calibratedFemurNormY)
             val driftCm = if (bar != null) {
                 GeometryUtils.signedForwardDriftNormY(bar.x, frameRefX[i], facingRight, aspectRatio) * cmPerNormY
             } else {
@@ -212,7 +254,8 @@ object PowerliftingAnalyzer {
             }
 
             val liveVerdict = if (detectedLift == LiftType.SQUAT && angles.primaryAngleDeg != null &&
-                (framePhases[i] == MovementPhase.BOTTOM_PAUSE || framePhases[i] == MovementPhase.ECCENTRIC)
+                (framePhases[i] == MovementPhase.BOTTOM_PAUSE || framePhases[i] == MovementPhase.ECCENTRIC) &&
+                frameInstantVerdicts[i] != Verdict.INSUFFICIENT_DATA
             ) {
                 when {
                     angles.primaryAngleDeg <= -2f -> Verdict.GOOD_LIFT
@@ -229,7 +272,7 @@ object PowerliftingAnalyzer {
                 barPoint = bar,
                 phase = framePhases[i],
                 repNumber = frameRepNumbers[i],
-                velocityMps = velocityMps[i],
+                velocityMps = if (velSeries.valid[i]) velSeries.values[i] else null,
                 primaryAngleDeg = angles.primaryAngleDeg,
                 secondaryAngleDeg = angles.secondaryAngleDeg,
                 kneeAngleDeg = angles.kneeAngleDeg,
@@ -238,12 +281,7 @@ object PowerliftingAnalyzer {
             )
         }
 
-        val overallVerdict = when {
-            repMetricsList.isEmpty() -> Verdict.BORDERLINE
-            repMetricsList.all { it.verdict == Verdict.GOOD_LIFT } -> Verdict.GOOD_LIFT
-            repMetricsList.any { it.verdict == Verdict.NO_LIFT } -> Verdict.NO_LIFT
-            else -> Verdict.BORDERLINE
-        }
+        val overallVerdict = computeOverallVerdict(repMetricsList)
 
         val reportText = TechniqueReportGenerator.generate(
             liftType = detectedLift,
@@ -256,6 +294,7 @@ object PowerliftingAnalyzer {
             detectedLift = detectedLift,
             facingRight = facingRight,
             activeSide = activeSide,
+            cameraView = cameraView,
             videoWidth = safeWidth,
             videoHeight = safeHeight,
             durationSec = durationSec,
@@ -265,6 +304,114 @@ object PowerliftingAnalyzer {
             overallVerdict = overallVerdict,
             reportText = reportText
         )
+    }
+
+    internal fun computeOverallVerdict(reps: List<RepMetrics>): Verdict = when {
+        reps.isEmpty() -> Verdict.INSUFFICIENT_DATA
+        reps.any { it.verdict == Verdict.NO_LIFT } -> Verdict.NO_LIFT
+        reps.any { it.verdict == Verdict.INSUFFICIENT_DATA } -> Verdict.INSUFFICIENT_DATA
+        reps.any { it.verdict == Verdict.BORDERLINE } -> Verdict.BORDERLINE
+        else -> Verdict.GOOD_LIFT
+    }
+
+    /**
+     * Filters out stray single-pose detections that jumped onto a spotter or bystander near the frame edge.
+     * Clusters torso centroids along X and selects the strongest center-weighted cluster, discarding frames
+     * that deviate far from the primary lifter's spatial region.
+     */
+    internal fun filterSubjectOutliers(poses: List<PoseLandmarks?>): List<PoseLandmarks?> {
+        val centroids = arrayOfNulls<Point2D>(poses.size)
+        val validCentroids = mutableListOf<Point2D>()
+        for (i in poses.indices) {
+            val c = torsoCentroid(poses[i])
+            centroids[i] = c
+            if (c != null) validCentroids += c
+        }
+        if (validCentroids.size < 10) return poses
+
+        // Check if detections are bimodal along X (e.g. lifter in center + spotter on side edge)
+        val xs = validCentroids.map { it.x }.sorted()
+        val spreadX = xs[(xs.size * 0.90f).toInt().coerceIn(0, xs.lastIndex)] -
+            xs[(xs.size * 0.10f).toInt().coerceIn(0, xs.lastIndex)]
+        if (spreadX < 0.24f) {
+            // Single consistent person throughout the clip
+            return poses
+        }
+
+        // Build 10 X-bins (0.10 wide each) and check for a genuine multi-person bimodal split
+        // (two separated clusters with a low-density gap between them, or abrupt single-frame teleports > 0.20).
+        // Continuous walkout / walk-on-platform by a single lifter stays intact.
+        val bins = IntArray(10)
+        val binSumX = FloatArray(10)
+        for (c in validCentroids) {
+            val b = (c.x * 10f).toInt().coerceIn(0, 9)
+            bins[b]++
+            binSumX[b] += c.x
+        }
+
+        var teleportCount = 0
+        var prevC: Point2D? = null
+        for (i in centroids.indices) {
+            val c = centroids[i]
+            if (c != null && prevC != null && abs(c.x - prevC.x) > 0.20f) {
+                teleportCount++
+            }
+            if (c != null) prevC = c
+        }
+
+        // Check if there are two distinct populated peaks separated by an empty/near-empty valley
+        val populatedThreshold = max(4, (validCentroids.size * 0.08f).toInt())
+        val firstPop = bins.indexOfFirst { it >= populatedThreshold }
+        val lastPop = bins.indexOfLast { it >= populatedThreshold }
+        val hasBimodalValley = firstPop >= 0 && lastPop - firstPop >= 2 &&
+            ((firstPop + 1) until lastPop).any { bins[it] <= (validCentroids.size * 0.03f).toInt() }
+
+        if (!hasBimodalValley && teleportCount < 2) {
+            return poses
+        }
+
+        var bestCenterX = 0.5f
+        var bestScore = -1f
+        for (b in 0..9) {
+            var count = 0
+            var sx = 0f
+            for (k in max(0, b - 1)..min(9, b + 1)) {
+                count += bins[k]
+                sx += binSumX[k]
+            }
+            if (count < validCentroids.size * 0.22f) continue
+            val cx = sx / count.toFloat()
+            val centerWeight = (1.0f - 1.45f * abs(cx - 0.5f)).coerceAtLeast(0.25f)
+            val score = count.toFloat() * centerWeight
+            if (score > bestScore) {
+                bestScore = score
+                bestCenterX = cx
+            }
+        }
+
+        if (bestScore < 0f) return poses
+
+        return List(poses.size) { i ->
+            val c = centroids[i]
+            if (c == null || abs(c.x - bestCenterX) <= 0.22f) {
+                poses[i]
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun torsoCentroid(pose: PoseLandmarks?): Point2D? {
+        if (pose == null) return null
+        val pts = listOfNotNull(pose.leftShoulder, pose.rightShoulder, pose.leftHip, pose.rightHip)
+        if (pts.isEmpty()) return null
+        var sx = 0f
+        var sy = 0f
+        for (p in pts) {
+            sx += p.x
+            sy += p.y
+        }
+        return Point2D(sx / pts.size, sy / pts.size)
     }
 
     private data class FrameAngles(
@@ -277,6 +424,7 @@ object PowerliftingAnalyzer {
         pose: PoseLandmarks?,
         liftType: LiftType,
         side: BodySide,
+        cameraView: CameraView,
         aspectRatio: Float,
         calibratedFemurNormY: Float
     ): FrameAngles {
@@ -294,9 +442,13 @@ object PowerliftingAnalyzer {
 
         return when (liftType) {
             LiftType.SQUAT, LiftType.AUTO -> {
-                val depthDeg = if (hip != null && knee != null) {
-                    GeometryUtils.squatHipToParallelSignedDeg(hip, knee, aspectRatio, calibratedFemurNormY)
-                } else null
+                val depthDeg = computeSymmetricOrSideSquatDepth(
+                    pose = pose,
+                    activeSide = side,
+                    cameraView = cameraView,
+                    aspectRatio = aspectRatio,
+                    calibratedFemurNormY = calibratedFemurNormY
+                )
                 val torsoLeanDeg = if (hip != null && shoulder != null) {
                     GeometryUtils.angleFromVerticalUpDeg(hip, shoulder, aspectRatio)
                 } else null
@@ -323,15 +475,44 @@ object PowerliftingAnalyzer {
         }
     }
 
+    /**
+     * In OBLIQUE_3Q and FRONT views, averages both thighs when both same-frame (hip, knee) pairs
+     * are available to cancel near-leg vs. far-leg camera perspective tilt.
+     * In PROFILE views, uses same-side (hip, knee) on the active camera-facing side.
+     */
+    private fun computeSymmetricOrSideSquatDepth(
+        pose: PoseLandmarks,
+        activeSide: BodySide,
+        cameraView: CameraView,
+        aspectRatio: Float,
+        calibratedFemurNormY: Float
+    ): Float? {
+        val leftDepth = if (pose.leftHip != null && pose.leftKnee != null) {
+            GeometryUtils.squatHipToParallelSignedDeg(pose.leftHip, pose.leftKnee, aspectRatio, calibratedFemurNormY)
+        } else null
+        val rightDepth = if (pose.rightHip != null && pose.rightKnee != null) {
+            GeometryUtils.squatHipToParallelSignedDeg(pose.rightHip, pose.rightKnee, aspectRatio, calibratedFemurNormY)
+        } else null
+
+        if (cameraView != CameraView.PROFILE && leftDepth != null && rightDepth != null) {
+            return (leftDepth + rightDepth) * 0.5f
+        }
+        return if (activeSide == BodySide.LEFT) {
+            leftDepth ?: rightDepth
+        } else {
+            rightDepth ?: leftDepth
+        }
+    }
+
     fun deriveBarAnchor(
         pose: PoseLandmarks?,
         liftType: LiftType,
         side: BodySide,
-        isFrontView: Boolean = false
+        isFrontOrOblique: Boolean = false
     ): Point2D? {
         if (pose == null) return null
 
-        if (isFrontView) {
+        if (isFrontOrOblique) {
             return when (liftType) {
                 LiftType.SQUAT, LiftType.AUTO -> {
                     val ls = pose.leftShoulder
@@ -433,13 +614,14 @@ object PowerliftingAnalyzer {
     private fun analyzeSingleRep(
         liftType: LiftType,
         seg: RepSegmenter.RawRepSegment,
-        poses: List<PoseLandmarks?>,
+        rawSubjectPoses: List<PoseLandmarks?>,
+        smoothedPoses: List<PoseLandmarks?>,
         barPoints: List<Point2D?>,
         timestampsUs: LongArray,
-        velocityMps: FloatArray,
+        velSeries: SignalSmoothing.ValidatedSeries,
         activeSide: BodySide,
         facingRight: Boolean,
-        isFrontView: Boolean,
+        cameraView: CameraView,
         aspectRatio: Float,
         cmPerNormY: Float,
         calibratedFemurNormY: Float,
@@ -464,18 +646,26 @@ object PowerliftingAnalyzer {
             concentricRange = seg.turnaroundIdx..seg.endIdx
         }
 
+        // Compute concentric velocity strictly over VALID velocity samples (no artificial spikes or fabricated zeros)
         var peakVel = 0f
         var velSum = 0f
-        var velCount = 0
+        var validVelSamples = 0
+        var positiveVelSamples = 0
+        val concentricCount = (concentricRange.last - concentricRange.first + 1).coerceAtLeast(1)
         for (i in concentricRange) {
-            val v = velocityMps[i]
+            if (!velSeries.valid[i]) continue
+            validVelSamples++
+            val v = velSeries.values[i]
             if (v > 0.03f) {
                 if (v > peakVel) peakVel = v
                 velSum += v
-                velCount++
+                positiveVelSamples++
             }
         }
-        val meanVel = if (velCount > 0) velSum / velCount else 0f
+        val minRequiredValid = if (concentricCount >= 4) max(2, (concentricCount * 0.25f).toInt()) else 1
+        val velocityAvailable = validVelSamples >= minRequiredValid && positiveVelSamples >= 1
+        val peakVelOut: Float? = if (velocityAvailable) peakVel else null
+        val meanVelOut: Float? = if (velocityAvailable) velSum / positiveVelSamples else null
 
         val startBar = barPoints[seg.startIdx] ?: barPoints[seg.turnaroundIdx]
         val turnBar = barPoints[seg.turnaroundIdx] ?: startBar
@@ -499,28 +689,36 @@ object PowerliftingAnalyzer {
 
         return when (liftType) {
             LiftType.SQUAT, LiftType.AUTO -> evaluateSquatRep(
-                seg, poses, activeSide, isFrontView, aspectRatio, calibratedFemurNormY,
+                seg, rawSubjectPoses, smoothedPoses, timestampsUs, activeSide, cameraView,
+                aspectRatio, calibratedFemurNormY,
                 startTimeSec, endTimeSec, eccentricSec, pauseDurationSec, concentricSec,
-                peakVel, meanVel, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
+                peakVelOut, meanVelOut, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
             )
             LiftType.BENCH -> evaluateBenchRep(
-                seg, poses, barPoints, activeSide, isFrontView, aspectRatio, cmPerNormY,
+                seg, smoothedPoses, barPoints, activeSide, cameraView, aspectRatio, cmPerNormY,
                 startTimeSec, endTimeSec, eccentricSec, pauseDurationSec, concentricSec,
-                peakVel, meanVel, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
+                peakVelOut, meanVelOut, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
             )
             LiftType.DEADLIFT -> evaluateDeadliftRep(
-                seg, poses, velocityMps, activeSide, aspectRatio, cmPerNormY,
+                seg, smoothedPoses, velSeries, activeSide, aspectRatio, cmPerNormY,
                 startTimeSec, endTimeSec, eccentricSec, pauseDurationSec, concentricSec,
-                peakVel, meanVel, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
+                peakVelOut, meanVelOut, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
             )
         }
     }
 
+    private data class DepthSample(
+        val deg: Float,
+        val directlyObserved: Boolean
+    )
+
     private fun evaluateSquatRep(
         seg: RepSegmenter.RawRepSegment,
-        poses: List<PoseLandmarks?>,
+        rawSubjectPoses: List<PoseLandmarks?>,
+        smoothedPoses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
         activeSide: BodySide,
-        isFrontView: Boolean,
+        cameraView: CameraView,
         aspectRatio: Float,
         calibratedFemurNormY: Float,
         startTimeSec: Float,
@@ -528,8 +726,8 @@ object PowerliftingAnalyzer {
         eccentricSec: Float,
         pauseDurationSec: Float,
         concentricSec: Float,
-        peakVel: Float,
-        meanVel: Float,
+        peakVel: Float?,
+        meanVel: Float?,
         romCm: Float,
         maxFwdCm: Float,
         maxBackCm: Float,
@@ -539,36 +737,53 @@ object PowerliftingAnalyzer {
         issues: MutableList<String>,
         highlights: MutableList<String>
     ): RepMetrics {
-        val windowLo = max(seg.startIdx, seg.turnaroundIdx - 3)
-        val windowHi = min(seg.endIdx, seg.turnaroundIdx + 3)
+        // 1. Collect bottom-window depth samples strictly within [seg.startIdx..seg.endIdx]
+        // and +/- 300ms around turnaroundIdx, preferring same-frame same-side pairs.
+        val turnTs = timestampsUs[seg.turnaroundIdx]
+        val bottomDepthSamples = mutableListOf<DepthSample>()
 
-        val fallbackKnee = findNearestKnee(poses, seg.turnaroundIdx, seg.startIdx, seg.endIdx, activeSide)
+        for (i in seg.startIdx..seg.endIdx) {
+            if (abs(timestampsUs[i] - turnTs) > SQUAT_BOTTOM_WINDOW_HALF_US) continue
+            val sample = measureInRepSquatDepth(
+                rawPoses = rawSubjectPoses,
+                timestampsUs = timestampsUs,
+                frameIdx = i,
+                repStartIdx = seg.startIdx,
+                repEndIdx = seg.endIdx,
+                activeSide = activeSide,
+                cameraView = cameraView,
+                aspectRatio = aspectRatio,
+                calibratedFemurNormY = calibratedFemurNormY
+            )
+            if (sample != null) {
+                bottomDepthSamples += sample
+            }
+        }
 
-        var minDepthDeg = Float.POSITIVE_INFINITY
+        // Require temporal support: >= 2 directly observed hip-knee pairs + 3-sample moving median
+        val observedCount = bottomDepthSamples.count { it.directlyObserved }
+        val depthValue: Float? = if (observedCount >= MIN_OBSERVED_DEPTH_SAMPLES) {
+            val smoothedDepths = SignalSmoothing.movingMedian3(bottomDepthSamples.map { it.deg })
+            smoothedDepths.minOrNull()
+        } else {
+            null
+        }
+
         var maxTorsoLean = 0f
         var minKneeDeg = Float.POSITIVE_INFINITY
         val bottomLeans = mutableListOf<Float>()
 
         for (i in seg.startIdx..seg.endIdx) {
-            val p = poses[i] ?: continue
+            val p = smoothedPoses[i] ?: continue
             val shoulder = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
             val hip = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
             val knee = p.knee(activeSide) ?: p.leftKnee ?: p.rightKnee
             val ankle = p.ankle(activeSide) ?: p.leftAnkle ?: p.rightAnkle
 
-            if (hip != null && i in windowLo..windowHi) {
-                val effectiveKnee = knee ?: fallbackKnee
-                if (effectiveKnee != null) {
-                    val depth = GeometryUtils.squatHipToParallelSignedDeg(
-                        hip, effectiveKnee, aspectRatio, calibratedFemurNormY
-                    )
-                    if (depth < minDepthDeg) minDepthDeg = depth
-                }
-            }
             if (hip != null && shoulder != null) {
                 val lean = GeometryUtils.angleFromVerticalUpDeg(hip, shoulder, aspectRatio)
                 if (lean > maxTorsoLean) maxTorsoLean = lean
-                if (i in windowLo..windowHi) bottomLeans += lean
+                if (abs(timestampsUs[i] - turnTs) <= SQUAT_BOTTOM_WINDOW_HALF_US) bottomLeans += lean
             }
             if (hip != null && knee != null && ankle != null) {
                 val kneeAng = GeometryUtils.jointAngleDeg(hip, knee, ankle, aspectRatio)
@@ -576,13 +791,14 @@ object PowerliftingAnalyzer {
             }
         }
 
+        val isProfile = cameraView == CameraView.PROFILE
         val bottomTorsoLean = if (bottomLeans.isNotEmpty()) {
             bottomLeans.sorted()[bottomLeans.size / 2]
         } else 0f
         val earlyAscentEnd = min(seg.endIdx, seg.turnaroundIdx + max(2, (seg.endIdx - seg.turnaroundIdx) / 2))
         var maxEarlyAscentLean = bottomTorsoLean
         for (i in seg.turnaroundIdx..earlyAscentEnd) {
-            val p = poses[i] ?: continue
+            val p = smoothedPoses[i] ?: continue
             val shoulder = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
             val hip = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
             if (shoulder != null && hip != null) {
@@ -590,48 +806,16 @@ object PowerliftingAnalyzer {
                 if (lean > maxEarlyAscentLean) maxEarlyAscentLean = lean
             }
         }
-        val hipRiseBeforeShoulders = !isFrontView &&
+        val hipRiseBeforeShoulders = isProfile &&
             maxEarlyAscentLean >= 38f &&
             (maxEarlyAscentLean - bottomTorsoLean) >= 12f
 
-        val depthValue = if (minDepthDeg.isFinite()) minDepthDeg else null
         val kneeValue = if (minKneeDeg.isFinite()) minKneeDeg else null
 
+        // Evaluate non-depth biomechanical cues first, then apply depth verdict so missing depth NEVER passes!
         var verdict = Verdict.GOOD_LIFT
 
-        val goodDepthCutoff = if (strictIpf) -2.0f else 0.0f
-        val borderlineCutoff = if (strictIpf) 2.5f else 4.5f
-
-        if (depthValue != null) {
-            val dStr = formatSignedDeg(depthValue)
-            when {
-                depthValue <= goodDepthCutoff -> {
-                    highlights += when (lang) {
-                        AppLanguage.EN -> "Solid depth ($dStr below parallel)"
-                        AppLanguage.DE -> "Klare Tiefe ($dStr unter Parallel)"
-                        AppLanguage.RU -> "Уверенный досед ($dStr к параллели)"
-                    }
-                }
-                depthValue <= borderlineCutoff -> {
-                    verdict = Verdict.BORDERLINE
-                    issues += when (lang) {
-                        AppLanguage.EN -> "Borderline depth ($dStr) — IPF judges may call it high"
-                        AppLanguage.DE -> "Grenzwertige Tiefe ($dStr) — IPF-Kampfrichter könnten abwinken"
-                        AppLanguage.RU -> "Глубина на грани параллели ($dStr) — судьи IPF могут не засчитать"
-                    }
-                }
-                else -> {
-                    verdict = Verdict.NO_LIFT
-                    issues += when (lang) {
-                        AppLanguage.EN -> "High squat ($dStr above parallel)"
-                        AppLanguage.DE -> "Zu hoch ($dStr über Parallel)"
-                        AppLanguage.RU -> "Недосед ($dStr выше параллели)"
-                    }
-                }
-            }
-        }
-
-        if (!isFrontView && maxTorsoLean > 52f) {
+        if (isProfile && maxTorsoLean > 52f) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
             issues += when (lang) {
                 AppLanguage.EN -> "Excessive forward torso lean (${maxTorsoLean.toInt()}°)"
@@ -647,34 +831,95 @@ object PowerliftingAnalyzer {
                 AppLanguage.RU -> "Таз уходит вверх быстрее плеч на выходе из нижней точки («клёвок»)"
             }
         }
-        if (isFrontView) {
-            if (totalDriftCm > 9.5f) {
-                if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-                issues += when (lang) {
-                    AppLanguage.EN -> "Noticeable lateral bar shift (${fmt1(totalDriftCm)} cm) — focus on symmetry"
-                    AppLanguage.DE -> "Deutliche seitliche Hantelabweichung (${fmt1(totalDriftCm)} cm) — auf Symmetrie achten"
-                    AppLanguage.RU -> "Заметное боковое смещение грифа (${fmt1(totalDriftCm)} см) — контролируй симметрию"
-                }
-            } else if (totalDriftCm in 0.1f..6.0f) {
-                highlights += when (lang) {
-                    AppLanguage.EN -> "Balanced symmetrical bar path (${fmt1(totalDriftCm)} cm spread)"
-                    AppLanguage.DE -> "Symmetrischer Hantelpfad (${fmt1(totalDriftCm)} cm Abweichung)"
-                    AppLanguage.RU -> "Ровное симметричное движение грифа (разброс ${fmt1(totalDriftCm)} см)"
+
+        when (cameraView) {
+            CameraView.FRONT -> {
+                if (totalDriftCm > 9.5f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += when (lang) {
+                        AppLanguage.EN -> "Noticeable lateral bar shift (${fmt1(totalDriftCm)} cm) — focus on symmetry"
+                        AppLanguage.DE -> "Deutliche seitliche Hantelabweichung (${fmt1(totalDriftCm)} cm) — auf Symmetrie achten"
+                        AppLanguage.RU -> "Заметное боковое смещение грифа (${fmt1(totalDriftCm)} см) — контролируй симметрию"
+                    }
+                } else if (totalDriftCm in 0.1f..6.0f) {
+                    highlights += when (lang) {
+                        AppLanguage.EN -> "Balanced symmetrical bar path (${fmt1(totalDriftCm)} cm spread)"
+                        AppLanguage.DE -> "Symmetrischer Hantelpfad (${fmt1(totalDriftCm)} cm Abweichung)"
+                        AppLanguage.RU -> "Ровное симметричное движение грифа (разброс ${fmt1(totalDriftCm)} см)"
+                    }
                 }
             }
-        } else {
-            if (maxFwdCm > 8.5f) {
-                if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-                issues += when (lang) {
-                    AppLanguage.EN -> "Bar drifts forward by ${fmt1(maxFwdCm)} cm — keep balance over midfoot"
-                    AppLanguage.DE -> "Hantel wandert ${fmt1(maxFwdCm)} cm nach vorne — Druck auf Mittelfuß halten"
-                    AppLanguage.RU -> "Смещение грифа вперёд на ${fmt1(maxFwdCm)} см — держи центр тяжести на середине стопы"
+            CameraView.PROFILE -> {
+                if (maxFwdCm > 8.5f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += when (lang) {
+                        AppLanguage.EN -> "Bar drifts forward by ${fmt1(maxFwdCm)} cm — keep balance over midfoot"
+                        AppLanguage.DE -> "Hantel wandert ${fmt1(maxFwdCm)} cm nach vorne — Druck auf Mittelfuß halten"
+                        AppLanguage.RU -> "Смещение грифа вперёд на ${fmt1(maxFwdCm)} см — держи центр тяжести на середине стопы"
+                    }
+                } else if (totalDriftCm in 0.1f..6.5f) {
+                    highlights += when (lang) {
+                        AppLanguage.EN -> "Straight vertical bar path (${fmt1(totalDriftCm)} cm spread)"
+                        AppLanguage.DE -> "Sauberer vertikaler Hantelpfad (${fmt1(totalDriftCm)} cm Abweichung)"
+                        AppLanguage.RU -> "Ровная вертикальная траектория грифа (разброс ${fmt1(totalDriftCm)} см)"
+                    }
                 }
-            } else if (totalDriftCm in 0.1f..6.5f) {
-                highlights += when (lang) {
-                    AppLanguage.EN -> "Straight vertical bar path (${fmt1(totalDriftCm)} cm spread)"
-                    AppLanguage.DE -> "Sauberer vertikaler Hantelpfad (${fmt1(totalDriftCm)} cm Abweichung)"
-                    AppLanguage.RU -> "Ровная вертикальная траектория грифа (разброс ${fmt1(totalDriftCm)} см)"
+            }
+            CameraView.OBLIQUE_3Q -> {
+                // In 3/4 diagonal views, horizontal X combines sagittal lean and lateral shift,
+                // so only flag extreme shift (> 18 cm) rather than calling normal torso lean lateral drift.
+                if (totalDriftCm > 18.0f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += when (lang) {
+                        AppLanguage.EN -> "Large horizontal bar shift (${fmt1(totalDriftCm)} cm)"
+                        AppLanguage.DE -> "Große horizontale Hantelbewegung (${fmt1(totalDriftCm)} cm)"
+                        AppLanguage.RU -> "Большое горизонтальное смещение грифа (${fmt1(totalDriftCm)} см)"
+                    }
+                }
+            }
+        }
+
+        // Depth evaluation (explicit INSUFFICIENT_DATA when hip-knee measurement is unavailable)
+        val goodDepthCutoff = if (strictIpf) -2.0f else 0.0f
+        val borderlineCutoff = if (strictIpf) 2.5f else 4.5f
+
+        if (depthValue == null) {
+            if (verdict != Verdict.NO_LIFT) {
+                verdict = Verdict.INSUFFICIENT_DATA
+            }
+            issues.add(
+                0,
+                when (lang) {
+                    AppLanguage.EN -> "Squat depth could not be measured reliably (hip or knee occluded at bottom)"
+                    AppLanguage.DE -> "Kniebeugentiefe nicht sicher messbar (Hüfte oder Knie im Tiefpunkt verdeckt)"
+                    AppLanguage.RU -> "Не удалось надёжно измерить глубину приседа (таз или колено перекрыты в нижней точке)"
+                }
+            )
+        } else {
+            val dStr = formatSignedDeg(depthValue)
+            when {
+                depthValue <= goodDepthCutoff -> {
+                    highlights += when (lang) {
+                        AppLanguage.EN -> "Solid depth ($dStr below parallel)"
+                        AppLanguage.DE -> "Klare Tiefe ($dStr unter Parallel)"
+                        AppLanguage.RU -> "Уверенный досед ($dStr к параллели)"
+                    }
+                }
+                depthValue <= borderlineCutoff -> {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += when (lang) {
+                        AppLanguage.EN -> "Borderline depth ($dStr) — IPF judges may call it high"
+                        AppLanguage.DE -> "Grenzwertige Tiefe ($dStr) — IPF-Kampfrichter könnten abwinken"
+                        AppLanguage.RU -> "Глубина на грани параллели ($dStr) — судьи IPF могут не засчитать"
+                    }
+                }
+                else -> {
+                    verdict = Verdict.NO_LIFT
+                    issues += when (lang) {
+                        AppLanguage.EN -> "High squat ($dStr above parallel)"
+                        AppLanguage.DE -> "Zu hoch ($dStr über Parallel)"
+                        AppLanguage.RU -> "Недосед ($dStr выше параллели)"
+                    }
                 }
             }
         }
@@ -696,7 +941,7 @@ object PowerliftingAnalyzer {
             maxBackwardDriftCm = maxBackCm,
             totalHorizontalDriftCm = totalDriftCm,
             squatDepthDeg = depthValue,
-            maxTorsoLeanDeg = if (!isFrontView && maxTorsoLean > 0f) maxTorsoLean else null,
+            maxTorsoLeanDeg = if (isProfile && maxTorsoLean > 0f) maxTorsoLean else null,
             minKneeAngleDeg = kneeValue,
             hipRiseBeforeShoulders = hipRiseBeforeShoulders,
             verdict = verdict,
@@ -705,29 +950,94 @@ object PowerliftingAnalyzer {
         )
     }
 
-    private fun findNearestKnee(
-        poses: List<PoseLandmarks?>,
-        centerIdx: Int,
-        startIdx: Int,
-        endIdx: Int,
-        side: BodySide
-    ): Point2D? {
-        val maxRadius = max(centerIdx - startIdx, endIdx - centerIdx).coerceAtLeast(30)
-        for (d in 0..maxRadius) {
-            val lo = centerIdx - d
-            if (lo >= 0) {
-                val p = poses[lo]
-                val k = p?.knee(side) ?: p?.leftKnee ?: p?.rightKnee
-                if (k != null) return k
+    /**
+     * Measures squat depth at [frameIdx] strictly within [repStartIdx..repEndIdx].
+     * - Prefers same-frame, same-side (hip, knee) pairs.
+     * - In OBLIQUE_3Q / FRONT views, averages left and right thighs when both are valid
+     *   to cancel perspective tilt between near and far legs.
+     * - Allows short timestamp-bounded interpolation (<= 250ms) ONLY from reliable same-side
+     *   bracketing knee samples inside the current rep; never crosses rep boundaries.
+     */
+    private fun measureInRepSquatDepth(
+        rawPoses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
+        frameIdx: Int,
+        repStartIdx: Int,
+        repEndIdx: Int,
+        activeSide: BodySide,
+        cameraView: CameraView,
+        aspectRatio: Float,
+        calibratedFemurNormY: Float
+    ): DepthSample? {
+        fun measureSide(side: BodySide): DepthSample? {
+            val pose = rawPoses[frameIdx] ?: return null
+            val hip = pose.hip(side) ?: return null
+            val directKnee = pose.knee(side)
+            if (directKnee != null) {
+                val deg = GeometryUtils.squatHipToParallelSignedDeg(hip, directKnee, aspectRatio, calibratedFemurNormY)
+                return DepthSample(deg, directlyObserved = true)
             }
-            val hi = centerIdx + d
-            if (hi < poses.size) {
-                val p = poses[hi]
-                val k = p?.knee(side) ?: p?.leftKnee ?: p?.rightKnee
-                if (k != null) return k
-            }
+            val interpKnee = interpolateKneeInRep(
+                rawPoses = rawPoses,
+                timestampsUs = timestampsUs,
+                frameIdx = frameIdx,
+                repStartIdx = repStartIdx,
+                repEndIdx = repEndIdx,
+                side = side,
+                maxGapUs = MAX_IN_REP_KNEE_GAP_US
+            ) ?: return null
+            val deg = GeometryUtils.squatHipToParallelSignedDeg(hip, interpKnee, aspectRatio, calibratedFemurNormY)
+            return DepthSample(deg, directlyObserved = false)
         }
-        return null
+
+        val left = measureSide(BodySide.LEFT)
+        val right = measureSide(BodySide.RIGHT)
+
+        if (cameraView != CameraView.PROFILE && left != null && right != null) {
+            return DepthSample(
+                deg = (left.deg + right.deg) * 0.5f,
+                directlyObserved = left.directlyObserved && right.directlyObserved
+            )
+        }
+        return if (activeSide == BodySide.LEFT) {
+            left ?: right
+        } else {
+            right ?: left
+        }
+    }
+
+    /**
+     * Linearly interpolates a missing same-side knee strictly from reliable bracketing samples
+     * inside [repStartIdx..repEndIdx] whose total time span is <= [maxGapUs].
+     */
+    private fun interpolateKneeInRep(
+        rawPoses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
+        frameIdx: Int,
+        repStartIdx: Int,
+        repEndIdx: Int,
+        side: BodySide,
+        maxGapUs: Long
+    ): Point2D? {
+        var lo = frameIdx - 1
+        while (lo >= repStartIdx && rawPoses[lo]?.knee(side) == null) lo--
+        if (lo < repStartIdx) return null
+
+        var hi = frameIdx + 1
+        while (hi <= repEndIdx && rawPoses[hi]?.knee(side) == null) hi++
+        if (hi > repEndIdx) return null
+
+        val spanUs = timestampsUs[hi] - timestampsUs[lo]
+        if (spanUs <= 0L || spanUs > maxGapUs) return null
+
+        val kLo = rawPoses[lo]?.knee(side) ?: return null
+        val kHi = rawPoses[hi]?.knee(side) ?: return null
+        val t = ((timestampsUs[frameIdx] - timestampsUs[lo]).toFloat() / spanUs.toFloat()).coerceIn(0f, 1f)
+        return Point2D(
+            x = kLo.x + (kHi.x - kLo.x) * t,
+            y = kLo.y + (kHi.y - kLo.y) * t,
+            confidence = min(kLo.confidence, kHi.confidence) * 0.85f
+        )
     }
 
     private fun evaluateBenchRep(
@@ -735,7 +1045,7 @@ object PowerliftingAnalyzer {
         poses: List<PoseLandmarks?>,
         barPoints: List<Point2D?>,
         activeSide: BodySide,
-        isFrontView: Boolean,
+        cameraView: CameraView,
         aspectRatio: Float,
         cmPerNormY: Float,
         startTimeSec: Float,
@@ -743,8 +1053,8 @@ object PowerliftingAnalyzer {
         eccentricSec: Float,
         pauseDurationSec: Float,
         concentricSec: Float,
-        peakVel: Float,
-        meanVel: Float,
+        peakVel: Float?,
+        meanVel: Float?,
         romCm: Float,
         maxFwdCm: Float,
         maxBackCm: Float,
@@ -754,6 +1064,7 @@ object PowerliftingAnalyzer {
         issues: MutableList<String>,
         highlights: MutableList<String>
     ): RepMetrics {
+        val isProfile = cameraView == CameraView.PROFILE
         var minElbowDeg = Float.POSITIVE_INFINITY
         var bottomForearmDev = 0f
         var lockoutElbowDeg = 0f
@@ -771,14 +1082,14 @@ object PowerliftingAnalyzer {
                     lockoutElbowDeg = elbowAng
                 }
             }
-            if (!isFrontView && elbow != null && wrist != null && i == seg.turnaroundIdx) {
+            if (isProfile && elbow != null && wrist != null && i == seg.turnaroundIdx) {
                 bottomForearmDev = GeometryUtils.angleFromVerticalUpDeg(elbow, wrist, aspectRatio)
             }
         }
 
         val bottomBar = barPoints[seg.turnaroundIdx]
         val endBar = barPoints[seg.endIdx]
-        val jCurveCm = if (!isFrontView && bottomBar != null && endBar != null) {
+        val jCurveCm = if (isProfile && bottomBar != null && endBar != null) {
             abs(endBar.x - bottomBar.x) * aspectRatio * cmPerNormY
         } else null
 
@@ -827,7 +1138,7 @@ object PowerliftingAnalyzer {
             }
         }
 
-        if (!isFrontView && bottomForearmDev in 18f..65f) {
+        if (isProfile && bottomForearmDev in 18f..65f) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
             issues += when (lang) {
                 AppLanguage.EN -> "Forearm off vertical by ${bottomForearmDev.toInt()}° at chest"
@@ -866,7 +1177,7 @@ object PowerliftingAnalyzer {
     private fun evaluateDeadliftRep(
         seg: RepSegmenter.RawRepSegment,
         poses: List<PoseLandmarks?>,
-        velocityMps: FloatArray,
+        velSeries: SignalSmoothing.ValidatedSeries,
         activeSide: BodySide,
         aspectRatio: Float,
         cmPerNormY: Float,
@@ -875,8 +1186,8 @@ object PowerliftingAnalyzer {
         eccentricSec: Float,
         pauseDurationSec: Float,
         concentricSec: Float,
-        peakVel: Float,
-        meanVel: Float,
+        peakVel: Float?,
+        meanVel: Float?,
         romCm: Float,
         maxFwdCm: Float,
         maxBackCm: Float,
@@ -930,7 +1241,7 @@ object PowerliftingAnalyzer {
             val midHi = seg.turnaroundIdx - pullLen / 4
             var negativeRun = 0
             for (i in midLo..midHi) {
-                if (velocityMps[i] < -0.16f) {
+                if (velSeries.valid[i] && velSeries.values[i] < -0.16f) {
                     negativeRun++
                     if (negativeRun >= 3) {
                         hitchingDetected = true

@@ -90,16 +90,19 @@ object AppStrings {
             Verdict.GOOD_LIFT -> "Good Lift"
             Verdict.BORDERLINE -> "Borderline / Notes"
             Verdict.NO_LIFT -> "No Lift"
+            Verdict.INSUFFICIENT_DATA -> "Insufficient Data"
         }
         AppLanguage.DE -> when (verdict) {
             Verdict.GOOD_LIFT -> "Gültig"
             Verdict.BORDERLINE -> "Grenzwertig / Hinweise"
             Verdict.NO_LIFT -> "Ungültig"
+            Verdict.INSUFFICIENT_DATA -> "Unzureichende Daten"
         }
         AppLanguage.RU -> when (verdict) {
             Verdict.GOOD_LIFT -> "Зачёт"
             Verdict.BORDERLINE -> "На грани / замечания"
             Verdict.NO_LIFT -> "Незачёт"
+            Verdict.INSUFFICIENT_DATA -> "Недостаточно данных"
         }
     }
 
@@ -108,16 +111,19 @@ object AppStrings {
             Verdict.GOOD_LIFT -> "GOOD LIFT"
             Verdict.BORDERLINE -> "BORDERLINE"
             Verdict.NO_LIFT -> "NO LIFT"
+            Verdict.INSUFFICIENT_DATA -> "NO DATA"
         }
         AppLanguage.DE -> when (verdict) {
             Verdict.GOOD_LIFT -> "GÜLTIG"
             Verdict.BORDERLINE -> "GRENZW."
             Verdict.NO_LIFT -> "UNGÜLTIG"
+            Verdict.INSUFFICIENT_DATA -> "KEINE DATEN"
         }
         AppLanguage.RU -> when (verdict) {
             Verdict.GOOD_LIFT -> "ЗАЧЁТ"
             Verdict.BORDERLINE -> "НА ГРАНИ"
             Verdict.NO_LIFT -> "НЕЗАЧЁТ"
+            Verdict.INSUFFICIENT_DATA -> "НЕТ ДАННЫХ"
         }
     }
 

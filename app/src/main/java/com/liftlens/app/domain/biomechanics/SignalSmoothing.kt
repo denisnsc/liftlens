@@ -7,15 +7,29 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Signal smoothing and gap interpolation for pose keypoints and barbell trajectories.
+ * Signal smoothing, timestamp-bounded gap interpolation, and validity-aware velocity estimation
+ * for pose keypoints and barbell trajectories.
  */
 object SignalSmoothing {
 
+    const val DEFAULT_MAX_BAR_GAP_US = 200_000L // 200ms max gap for timestamp-based interpolation
+    const val DEFAULT_MAX_VEL_WINDOW_US = 350_000L // 350ms max derivative span
+
+    data class ValidatedSeries(
+        val values: FloatArray,
+        val valid: BooleanArray
+    )
+
     /**
-     * Fill short missing gaps (up to [maxGapFrames]) in a nullable point series via linear interpolation.
+     * Fill short missing gaps (duration <= [maxGapUs]) using actual timestamps.
+     * Never extrapolates leading/trailing gaps and leaves long dropouts null.
      */
-    fun interpolateGaps(points: List<Point2D?>, maxGapFrames: Int = 6): List<Point2D?> {
-        if (points.isEmpty()) return points
+    fun interpolateGapsByTime(
+        points: List<Point2D?>,
+        timestampsUs: LongArray,
+        maxGapUs: Long = DEFAULT_MAX_BAR_GAP_US
+    ): List<Point2D?> {
+        if (points.isEmpty() || points.size != timestampsUs.size) return points
         val out = points.toMutableList()
         var i = 0
         while (i < out.size) {
@@ -26,17 +40,21 @@ object SignalSmoothing {
             val gapStart = i
             while (i < out.size && out[i] == null) i++
             val gapEnd = i - 1
-            val gapLen = gapEnd - gapStart + 1
-            val prev = if (gapStart > 0) out[gapStart - 1] else null
-            val next = if (i < out.size) out[i] else null
-            if (prev != null && next != null && gapLen <= maxGapFrames) {
-                for (k in gapStart..gapEnd) {
-                    val t = (k - gapStart + 1).toFloat() / (gapLen + 1).toFloat()
-                    out[k] = Point2D(
-                        x = prev.x + (next.x - prev.x) * t,
-                        y = prev.y + (next.y - prev.y) * t,
-                        confidence = min(prev.confidence, next.confidence) * 0.85f
-                    )
+            val prevIdx = gapStart - 1
+            val nextIdx = i
+            if (prevIdx >= 0 && nextIdx < out.size) {
+                val prev = out[prevIdx]
+                val next = out[nextIdx]
+                val spanUs = timestampsUs[nextIdx] - timestampsUs[prevIdx]
+                if (prev != null && next != null && spanUs in 1L..maxGapUs) {
+                    for (k in gapStart..gapEnd) {
+                        val t = ((timestampsUs[k] - timestampsUs[prevIdx]).toFloat() / spanUs.toFloat()).coerceIn(0f, 1f)
+                        out[k] = Point2D(
+                            x = prev.x + (next.x - prev.x) * t,
+                            y = prev.y + (next.y - prev.y) * t,
+                            confidence = min(prev.confidence, next.confidence) * 0.85f
+                        )
+                    }
                 }
             }
         }
@@ -44,43 +62,89 @@ object SignalSmoothing {
     }
 
     /**
-     * Zero-phase triangular-weighted moving average (forward + backward feel, preserves turnaround peaks).
+     * Zero-phase triangular-weighted moving average over only VALID samples.
+     * Invalid samples stay invalid (Float.NaN) and never blend across long dropouts.
      */
-    fun smoothFloatSeries(values: FloatArray, radius: Int = 2): FloatArray {
-        if (values.size <= 2 || radius <= 0) return values.copyOf()
-        val out = FloatArray(values.size)
-        for (i in values.indices) {
+    fun smoothFloatSeriesWithValidity(
+        values: FloatArray,
+        validMask: BooleanArray,
+        timestampsUs: LongArray,
+        radius: Int = 2,
+        maxNeighborSpanUs: Long = DEFAULT_MAX_BAR_GAP_US
+    ): ValidatedSeries {
+        val n = values.size
+        val outVals = FloatArray(n) { Float.NaN }
+        val outValid = BooleanArray(n)
+        if (n == 0) return ValidatedSeries(outVals, outValid)
+
+        for (i in 0 until n) {
+            if (!validMask[i] || !values[i].isFinite()) continue
+            // Use a symmetric contiguous radius around i so linear ramps stay unbiased near dropout edges
+            var leftContig = 0
+            while (leftContig < radius && i - leftContig - 1 >= 0) {
+                val idx = i - leftContig - 1
+                if (!validMask[idx] || !values[idx].isFinite() ||
+                    abs(timestampsUs[i] - timestampsUs[idx]) > maxNeighborSpanUs
+                ) break
+                leftContig++
+            }
+            var rightContig = 0
+            while (rightContig < radius && i + rightContig + 1 < n) {
+                val idx = i + rightContig + 1
+                if (!validMask[idx] || !values[idx].isFinite() ||
+                    abs(timestampsUs[idx] - timestampsUs[i]) > maxNeighborSpanUs
+                ) break
+                rightContig++
+            }
+            val effRadius = min(leftContig, rightContig)
             var sum = 0f
             var weightSum = 0f
-            val lo = max(0, i - radius)
-            val hi = min(values.lastIndex, i + radius)
-            for (j in lo..hi) {
-                val w = (radius + 1 - abs(j - i)).toFloat()
+            for (j in (i - effRadius)..(i + effRadius)) {
+                val w = (effRadius + 1 - abs(j - i)).toFloat()
                 sum += values[j] * w
                 weightSum += w
             }
-            out[i] = if (weightSum > 0f) sum / weightSum else values[i]
+            if (weightSum > 0f) {
+                outVals[i] = sum / weightSum
+                outValid[i] = true
+            }
         }
-        return out
+        return ValidatedSeries(outVals, outValid)
     }
 
     /**
-     * Smooth a nullable 2D point series while preserving long null gaps.
+     * Smooth a nullable 2D point series using timestamp-bounded gap filling.
      */
-    fun smoothPoints(points: List<Point2D?>, radius: Int = 2, maxGapFrames: Int = 24): List<Point2D?> {
+    fun smoothPointsByTime(
+        points: List<Point2D?>,
+        timestampsUs: LongArray,
+        radius: Int = 2,
+        maxGapUs: Long = DEFAULT_MAX_BAR_GAP_US
+    ): List<Point2D?> {
         if (points.size <= 2 || radius <= 0) return points
-        val filled = interpolateGaps(points, maxGapFrames = maxGapFrames)
+        val filled = interpolateGapsByTime(points, timestampsUs, maxGapUs)
         val out = arrayOfNulls<Point2D>(filled.size)
         for (i in filled.indices) {
             val center = filled[i] ?: continue
+            var leftContig = 0
+            while (leftContig < radius && i - leftContig - 1 >= 0) {
+                val idx = i - leftContig - 1
+                if (filled[idx] == null || abs(timestampsUs[i] - timestampsUs[idx]) > maxGapUs) break
+                leftContig++
+            }
+            var rightContig = 0
+            while (rightContig < radius && i + rightContig + 1 < filled.size) {
+                val idx = i + rightContig + 1
+                if (filled[idx] == null || abs(timestampsUs[idx] - timestampsUs[i]) > maxGapUs) break
+                rightContig++
+            }
+            val effRadius = min(leftContig, rightContig)
             var sx = 0f
             var sy = 0f
             var wSum = 0f
-            val lo = max(0, i - radius)
-            val hi = min(filled.lastIndex, i + radius)
-            for (j in lo..hi) {
+            for (j in (i - effRadius)..(i + effRadius)) {
                 val pt = filled[j] ?: continue
-                val w = (radius + 1 - abs(j - i)).toFloat() * pt.confidence.coerceIn(0.2f, 1f)
+                val w = (effRadius + 1 - abs(j - i)).toFloat() * pt.confidence.coerceIn(0.2f, 1f)
                 sx += pt.x * w
                 sy += pt.y * w
                 wSum += w
@@ -95,19 +159,21 @@ object SignalSmoothing {
     }
 
     /**
-     * Smooth every joint across the entire video pose sequence.
+     * Smooth every joint across the pose sequence using a bounded timestamp gap limit
+     * so landmarks never bleed across different reps or long tracking dropouts.
      */
-    fun smoothPoseSequence(
+    fun smoothPoseSequenceByTime(
         poses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
         radius: Int = 2,
-        maxGapFrames: Int = 24
+        maxGapUs: Long = 220_000L
     ): List<PoseLandmarks?> {
         if (poses.isEmpty()) return poses
         val n = poses.size
 
         fun smoothJoint(selector: (PoseLandmarks) -> Point2D?): List<Point2D?> {
             val raw = List(n) { idx -> poses[idx]?.let(selector) }
-            return smoothPoints(raw, radius = radius, maxGapFrames = maxGapFrames)
+            return smoothPointsByTime(raw, timestampsUs, radius = radius, maxGapUs = maxGapUs)
         }
 
         val nose = smoothJoint { it.nose }
@@ -156,28 +222,85 @@ object SignalSmoothing {
     }
 
     /**
-     * Compute smoothed vertical velocity (positive = moving UPWARD in real world, i.e. decreasing screen Y).
+     * Compute smoothed upward velocity (m/s, positive = moving UP = decreasing screen Y)
+     * strictly over valid, contiguous intervals.
+     *
+     * Never differentiates across missing dropouts or spans > [maxWindowUs], preventing both
+     * reacquisition velocity spikes and fabricated zero-speed intervals during dropouts.
      */
-    fun computeUpwardVelocity(
+    fun computeUpwardVelocityWithValidity(
         ySeries: FloatArray,
+        validMask: BooleanArray,
         timestampsUs: LongArray,
-        cmPerNormY: Float
-    ): FloatArray {
+        cmPerNormY: Float,
+        maxWindowUs: Long = DEFAULT_MAX_VEL_WINDOW_US
+    ): ValidatedSeries {
         val n = ySeries.size
-        val velMps = FloatArray(n)
-        if (n < 2) return velMps
+        val rawVel = FloatArray(n) { Float.NaN }
+        val velValid = BooleanArray(n)
+        if (n < 2) return ValidatedSeries(rawVel, velValid)
 
         for (i in 0 until n) {
-            val prev = max(0, i - 1)
-            val next = min(n - 1, i + 1)
-            val dtSec = (timestampsUs[next] - timestampsUs[prev]) / 1_000_000f
+            if (!validMask[i] || !ySeries[i].isFinite()) continue
+            val prevOk = i > 0 && validMask[i - 1] && ySeries[i - 1].isFinite() &&
+                (timestampsUs[i] - timestampsUs[i - 1]) in 1L..maxWindowUs
+            val nextOk = i < n - 1 && validMask[i + 1] && ySeries[i + 1].isFinite() &&
+                (timestampsUs[i + 1] - timestampsUs[i]) in 1L..maxWindowUs
+
+            val lo: Int
+            val hi: Int
+            when {
+                prevOk && nextOk && (timestampsUs[i + 1] - timestampsUs[i - 1]) <= maxWindowUs -> {
+                    lo = i - 1
+                    hi = i + 1
+                }
+                prevOk -> {
+                    lo = i - 1
+                    hi = i
+                }
+                nextOk -> {
+                    lo = i
+                    hi = i + 1
+                }
+                else -> continue
+            }
+
+            val dtSec = (timestampsUs[hi] - timestampsUs[lo]) / 1_000_000f
             if (dtSec > 1e-4f) {
-                // Decreasing screen Y = moving upward
-                val dyNorm = ySeries[prev] - ySeries[next]
+                val dyNorm = ySeries[lo] - ySeries[hi]
                 val dyMeters = (dyNorm * cmPerNormY) / 100f
-                velMps[i] = dyMeters / dtSec
+                rawVel[i] = dyMeters / dtSec
+                velValid[i] = true
             }
         }
-        return smoothFloatSeries(velMps, radius = 2)
+
+        // Smooth velocity strictly inside contiguous valid segments (never bleeding across dropouts)
+        return smoothFloatSeriesWithValidity(
+            values = rawVel,
+            validMask = velValid,
+            timestampsUs = timestampsUs,
+            radius = 2,
+            maxNeighborSpanUs = maxWindowUs
+        )
+    }
+
+    /**
+     * 3-sample moving median over a list of finite floats.
+     * - Size >= 3: returns sliding 3-sample medians (rejects any isolated single-frame outlier).
+     * - Size == 2: returns single conservative max (less deep) value so 1 outlier cannot pass.
+     * - Size < 2: empty (insufficient temporal support).
+     */
+    fun movingMedian3(values: List<Float>): List<Float> {
+        if (values.size < 2) return emptyList()
+        if (values.size == 2) return listOf(max(values[0], values[1]))
+        val out = ArrayList<Float>(values.size - 2)
+        for (i in 1 until values.lastIndex) {
+            val a = values[i - 1]
+            val b = values[i]
+            val c = values[i + 1]
+            val med = a + b + c - min(a, min(b, c)) - max(a, max(b, c))
+            out += med
+        }
+        return out
     }
 }

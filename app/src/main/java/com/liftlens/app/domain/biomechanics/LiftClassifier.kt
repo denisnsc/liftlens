@@ -1,21 +1,25 @@
 package com.liftlens.app.domain.biomechanics
 
 import com.liftlens.app.domain.model.BodySide
+import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.LiftType
+import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
 import kotlin.math.abs
 
 /**
- * Classifies Squat vs Bench Press vs Deadlift and determines camera side & facing direction
- * purely from 2D pose landmarks (100% offline).
+ * Classifies Squat vs Bench Press vs Deadlift, determines camera side, facing direction,
+ * and distinguishes PROFILE vs OBLIQUE_3Q vs FRONT views purely from 2D pose landmarks.
  */
 object LiftClassifier {
 
     data class OrientationInfo(
         val activeSide: BodySide,
         val facingRight: Boolean,
-        val isFrontView: Boolean
-    )
+        val cameraView: CameraView
+    ) {
+        val isFrontView: Boolean get() = cameraView == CameraView.FRONT
+    }
 
     fun detectOrientation(poses: List<PoseLandmarks?>, aspectRatio: Float = 0.5625f): OrientationInfo {
         var leftConfSum = 0f
@@ -42,9 +46,9 @@ object LiftClassifier {
             val lh = pose.leftHip
             val rh = pose.rightHip
             if (ls != null && rs != null && (lh != null || rh != null)) {
-                val midSh = com.liftlens.app.domain.model.Point2D((ls.x + rs.x) * 0.5f, (ls.y + rs.y) * 0.5f)
+                val midSh = Point2D((ls.x + rs.x) * 0.5f, (ls.y + rs.y) * 0.5f)
                 val midHip = if (lh != null && rh != null) {
-                    com.liftlens.app.domain.model.Point2D((lh.x + rh.x) * 0.5f, (lh.y + rh.y) * 0.5f)
+                    Point2D((lh.x + rh.x) * 0.5f, (lh.y + rh.y) * 0.5f)
                 } else {
                     lh ?: rh!!
                 }
@@ -79,17 +83,15 @@ object LiftClassifier {
         val medianShRatio = if (shoulderWidthRatios.isNotEmpty()) {
             shoulderWidthRatios.sorted()[shoulderWidthRatios.size / 2]
         } else 0f
-        val isFrontView = medianShRatio > 0.34f
-        return OrientationInfo(activeSide = activeSide, facingRight = facingRight, isFrontView = isFrontView)
+
+        val cameraView = when {
+            medianShRatio >= 0.60f -> CameraView.FRONT
+            medianShRatio >= 0.30f -> CameraView.OBLIQUE_3Q
+            else -> CameraView.PROFILE
+        }
+        return OrientationInfo(activeSide = activeSide, facingRight = facingRight, cameraView = cameraView)
     }
 
-    /**
-     * Heuristic offline exercise classifier:
-     * 1. Bench Press: torso (shoulder-to-hip) is mostly horizontal throughout the set (> 62° from vertical).
-     * 2. Squat vs Deadlift:
-     *    - Squat: wrists stay near or above shoulder level (holding bar on back), hips travel deeply vertically.
-     *    - Deadlift: wrists hang well BELOW shoulders (near hips/knees/shins), and start below knees/hips.
-     */
     fun classifyLift(
         poses: List<PoseLandmarks?>,
         activeSide: BodySide,
@@ -97,7 +99,6 @@ object LiftClassifier {
     ): LiftType {
         val torsoAngles = mutableListOf<Float>()
         val wristBelowShoulderNorm = mutableListOf<Float>()
-        val hipYs = mutableListOf<Float>()
 
         for (pose in poses) {
             if (pose == null) continue
@@ -108,12 +109,9 @@ object LiftClassifier {
             if (shoulder != null && hip != null) {
                 val torsoFromVert = GeometryUtils.angleFromVerticalUpDeg(hip, shoulder, aspectRatio)
                 torsoAngles += torsoFromVert
-                hipYs += hip.y
 
                 if (wrist != null) {
                     val torsoLen = GeometryUtils.distanceNormY(shoulder, hip, aspectRatio).coerceAtLeast(0.05f)
-                    // Positive => wrist is LOWER on screen than shoulder (deadlift)
-                    // Near 0 or negative => wrist is near/above shoulder (squat or bench)
                     wristBelowShoulderNorm += (wrist.y - shoulder.y) / torsoLen
                 }
             }
@@ -122,7 +120,6 @@ object LiftClassifier {
         if (torsoAngles.isEmpty()) return LiftType.SQUAT
 
         val medianTorsoFromVert = torsoAngles.sorted()[torsoAngles.size / 2]
-        // Lying on a bench: shoulder-hip segment is nearly horizontal (~75-95 deg from vertical)
         if (medianTorsoFromVert >= 64f) {
             return LiftType.BENCH
         }
@@ -133,8 +130,6 @@ object LiftClassifier {
             0f
         }
 
-        // In deadlift, arms hang straight down: wrist is ~0.85 to 1.6 torso lengths below shoulder
-        // In squat, hands hold the bar on the back: wrist is near shoulder height (-0.2 to +0.35 torso lengths)
         return if (medianWristBelowShoulder > 0.52f) {
             LiftType.DEADLIFT
         } else {
