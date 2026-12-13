@@ -65,7 +65,7 @@ object VideoAnalysisPipeline {
             config = config
         )
 
-        val outDir = File(context.cacheDir, "analyzed").apply { mkdirs() }
+        val outDir = File(context.filesDir, "exports").apply { mkdirs() }
         outDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach { it.delete() }
         val outFile = File(outDir, "liftlens_${analysis.detectedLift.name.lowercase()}_${System.currentTimeMillis()}.mp4")
 

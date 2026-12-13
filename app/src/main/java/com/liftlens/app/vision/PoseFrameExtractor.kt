@@ -45,9 +45,9 @@ data class VideoMetadata(
  */
 object PoseFrameExtractor {
 
-    private const val MAX_ANALYSIS_DIM = 480
+    private const val MAX_ANALYSIS_DIM = 720
     private const val MIN_ANALYSIS_INTERVAL_US = 45_000L // ~22 fps max analysis rate (fast & smooth)
-    private const val MIN_LANDMARK_CONFIDENCE = 0.18f
+    private const val MIN_LANDMARK_CONFIDENCE = 0.15f
 
     fun readMetadata(context: Context, uri: Uri): VideoMetadata {
         val retriever = MediaMetadataRetriever()
@@ -186,15 +186,23 @@ object PoseFrameExtractor {
                                 pixelBuffer.rewind()
                                 reusableBitmap.copyPixelsFromBuffer(pixelBuffer)
 
-                                val inputImage = InputImage.fromBitmap(reusableBitmap, 0)
-                                val mlPose = poseDetector.process(inputImage).await()
+                                // Pass an immutable snapshot to ML Kit so STREAM_MODE never reads mutated memory
+                                val frameBitmap = reusableBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                val mlPose = try {
+                                    poseDetector.process(InputImage.fromBitmap(frameBitmap, 0)).await()
+                                } finally {
+                                    frameBitmap.recycle()
+                                }
                                 val landmarks = convertPose(mlPose, analysisW.toFloat(), analysisH.toFloat())
 
-                                // Optional barbell sleeve local contrast refinement
-                                val roughSide = pickSide(landmarks)
-                                val anchor = PowerliftingAnalyzer.deriveBarAnchor(landmarks, selectedLift, roughSide)
-                                val refinedBar = if (anchor != null) {
-                                    BarRefiner.refineBarPoint(reusableBitmap, anchor, previousBar)
+                                // Only run visual plate refinement when lift type is explicitly known;
+                                // for AUTO mode let PowerliftingAnalyzer derive the exact lift- & view-aware anchor.
+                                val refinedBar = if (selectedLift != LiftType.AUTO && landmarks != null) {
+                                    val roughSide = pickSide(landmarks)
+                                    val anchor = PowerliftingAnalyzer.deriveBarAnchor(landmarks, selectedLift, roughSide)
+                                    if (anchor != null) {
+                                        BarRefiner.refineBarPoint(reusableBitmap, anchor, previousBar)
+                                    } else null
                                 } else null
                                 if (refinedBar != null) previousBar = refinedBar
 

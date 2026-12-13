@@ -25,11 +25,11 @@ import kotlin.math.atan2
 import kotlin.math.min
 
 /**
- * Draws pro-grade powerlifting telemetry onto a transparent Android Canvas:
- * - Multi-rep color-coded glowing bar path + vertical plumb reference line
- * - Pose skeleton with active-side emphasis & squat parallel reference line
- * - Live joint angle callouts (e.g. "-7.2°" depth, torso lean, knee/elbow/hip angles)
- * - Clean top HUD (Exercise, Rep #, Phase, Velocity, Verdict) & bottom angle bar
+ * Draws high-contrast powerlifting telemetry onto a transparent Android Canvas:
+ * - Multi-rep color-coded glowing bar path + vertical plumb line + live bar speed tag
+ * - Dark-outlined pose skeleton (both sides + torso crossbars) + squat parallel line
+ * - Crisp joint angle arcs & callout pills (depth, torso, knee, elbow, back)
+ * - Always-visible live bar velocity (m/s), drift (cm), rep/phase HUD, and floating verdict pill
  */
 class OverlayRenderer(
     private val width: Int,
@@ -39,22 +39,29 @@ class OverlayRenderer(
 ) {
     private val scale = min(width, height) / 720f
 
+    private val boneCasingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(175, 10, 14, 20)
+        strokeWidth = 9.5f * scale
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
     private val bonePaintActive = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(225, 241, 245, 249)
-        strokeWidth = 4.5f * scale
+        color = Color.argb(245, 248, 250, 252)
+        strokeWidth = 5.2f * scale
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
 
     private val bonePaintFar = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(95, 148, 163, 184)
-        strokeWidth = 3f * scale
+        color = Color.argb(140, 148, 163, 184)
+        strokeWidth = 3.6f * scale
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
 
     private val highlightSegmentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = 7.5f * scale
+        strokeWidth = 8.5f * scale
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
@@ -66,54 +73,54 @@ class OverlayRenderer(
 
     private val jointStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        strokeWidth = 2.2f * scale
+        strokeWidth = 2.6f * scale
         style = Paint.Style.STROKE
     }
 
     private val plumbLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(145, 226, 232, 240)
-        strokeWidth = 2.4f * scale
+        color = Color.argb(175, 226, 232, 240)
+        strokeWidth = 2.8f * scale
         style = Paint.Style.STROKE
         pathEffect = DashPathEffect(floatArrayOf(12f * scale, 10f * scale), 0f)
     }
 
     private val parallelLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(210, 250, 204, 21)
-        strokeWidth = 3f * scale
+        color = Color.argb(235, 250, 204, 21)
+        strokeWidth = 3.6f * scale
         style = Paint.Style.STROKE
         pathEffect = DashPathEffect(floatArrayOf(10f * scale, 8f * scale), 0f)
     }
 
     private val ghostPathPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(85, 203, 213, 225)
-        strokeWidth = 4f * scale
+        color = Color.argb(95, 203, 213, 225)
+        strokeWidth = 4.2f * scale
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
 
     private val barGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = 12f * scale
+        strokeWidth = 14f * scale
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
 
     private val barCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = 5.5f * scale
+        strokeWidth = 6.2f * scale
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
 
     private val hudCardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(188, 13, 17, 23)
+        color = Color.argb(198, 13, 17, 23)
         style = Paint.Style.FILL
     }
 
     private val hudBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(110, 148, 163, 184)
-        strokeWidth = 1.6f * scale
+        color = Color.argb(125, 148, 163, 184)
+        strokeWidth = 1.8f * scale
         style = Paint.Style.STROKE
     }
 
@@ -133,22 +140,29 @@ class OverlayRenderer(
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
     }
 
-    private val metricValuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 25f * scale
+    private val velocityValuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 211, 238)
+        textSize = 28f * scale
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
     private val calloutTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 24f * scale
+        textSize = 23f * scale
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val smallPillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 19f * scale
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
 
     private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 34, 211, 238)
-        strokeWidth = 3.5f * scale
+        color = Color.argb(235, 34, 211, 238)
+        strokeWidth = 4.2f * scale
         style = Paint.Style.STROKE
     }
 
@@ -189,7 +203,7 @@ class OverlayRenderer(
         val frames = result.frames
         val activeRep = currentFrame.repNumber
 
-        // 1. Draw subtle ghost trajectories for completed previous reps
+        // 1. Subtle ghost trajectories for completed previous reps
         for (rep in result.reps) {
             if (rep.endFrameIdx < currentIdx) {
                 val path = Path()
@@ -209,49 +223,58 @@ class OverlayRenderer(
             }
         }
 
-        // 2. Determine start of active trail (start of current rep, or last 60 frames if idle)
+        // 2. Active trail start
         val activeRepObj = result.reps.firstOrNull { it.repNumber == activeRep }
         val trailStart = activeRepObj?.startFrameIdx ?: (currentIdx - 45).coerceAtLeast(0)
 
-        // Draw vertical plumb line from rep start bar X
+        // Vertical plumb line from rep start bar X
         val startPt = activeRepObj?.let { frames.getOrNull(it.startFrameIdx)?.barPoint }
         if (startPt != null) {
             val rx = startPt.x * width
-            val topY = (startPt.y * height - height * 0.12f).coerceAtLeast(height * 0.08f)
-            val botY = (startPt.y * height + height * 0.45f).coerceAtMost(height * 0.90f)
+            val topY = (startPt.y * height - height * 0.12f).coerceAtLeast(height * 0.12f)
+            val botY = (startPt.y * height + height * 0.45f).coerceAtMost(height * 0.88f)
             canvas.drawLine(rx, topY, rx, botY, plumbLinePaint)
         }
 
-        // 3. Draw active phase-colored glowing bar trajectory up to currentIdx
+        // 3. Phase-colored glowing bar trajectory up to currentIdx
         var prevPt: Point2D? = null
         for (i in trailStart..currentIdx) {
             val f = frames[i]
             val pt = f.barPoint ?: continue
             if (prevPt != null) {
                 val color = phaseColor(f.phase)
-                barGlowPaint.color = Color.argb(75, Color.red(color), Color.green(color), Color.blue(color))
+                barGlowPaint.color = Color.argb(95, Color.red(color), Color.green(color), Color.blue(color))
                 barCorePaint.color = color
-                val x1 = prevPt.x * width
-                val y1 = prevPt.y * height
-                val x2 = pt.x * width
-                val y2 = pt.y * height
-                canvas.drawLine(x1, y1, x2, y2, barGlowPaint)
-                canvas.drawLine(x1, y1, x2, y2, barCorePaint)
+                canvas.drawLine(prevPt.x * width, prevPt.y * height, pt.x * width, pt.y * height, barGlowPaint)
+                canvas.drawLine(prevPt.x * width, prevPt.y * height, pt.x * width, pt.y * height, barCorePaint)
             }
             prevPt = pt
         }
 
-        // 4. Current bar reticle
+        // 4. Current bar reticle + live speed tag next to bar
         val bar = currentFrame.barPoint
         if (bar != null) {
             val bx = bar.x * width
             val by = bar.y * height
             val col = phaseColor(currentFrame.phase)
-            badgeFillPaint.color = Color.argb(90, Color.red(col), Color.green(col), Color.blue(col))
-            canvas.drawCircle(bx, by, 18f * scale, badgeFillPaint)
+            badgeFillPaint.color = Color.argb(105, Color.red(col), Color.green(col), Color.blue(col))
+            canvas.drawCircle(bx, by, 20f * scale, badgeFillPaint)
             badgeFillPaint.color = col
-            canvas.drawCircle(bx, by, 8.5f * scale, badgeFillPaint)
-            canvas.drawCircle(bx, by, 8.5f * scale, jointStrokePaint)
+            canvas.drawCircle(bx, by, 9.5f * scale, badgeFillPaint)
+            canvas.drawCircle(bx, by, 9.5f * scale, jointStrokePaint)
+
+            val speedAbs = abs(currentFrame.velocityMps)
+            if (speedAbs >= 0.06f) {
+                val speedTag = String.format(Locale.US, "%.2f %s", speedAbs, AppStrings.unitMps(config.language))
+                drawPill(
+                    canvas = canvas,
+                    cx = bx + 68f * scale,
+                    cy = by - 26f * scale,
+                    text = speedTag,
+                    bgColor = Color.argb(215, 15, 23, 42),
+                    textPaint = smallPillTextPaint
+                )
+            }
         }
     }
 
@@ -259,17 +282,21 @@ class OverlayRenderer(
         val active = result.activeSide
         val far = if (active == BodySide.LEFT) BodySide.RIGHT else BodySide.LEFT
 
-        // Draw far side softly first
+        // Torso cross-bars (visible in 3/4 and front views)
+        drawBone(canvas, pose.leftShoulder, pose.rightShoulder, bonePaintFar, withCasing = false)
+        drawBone(canvas, pose.leftHip, pose.rightHip, bonePaintFar, withCasing = false)
+
+        // Far side softly
         drawSideBones(canvas, pose, far, bonePaintFar, drawJoints = false)
-        // Draw active camera-facing side crisply
+        // Active side crisply with dark casing
         drawSideBones(canvas, pose, active, bonePaintActive, drawJoints = true)
 
-        // Lift-specific highlighted segments
-        val hip = pose.hip(active)
-        val knee = pose.knee(active)
-        val shoulder = pose.shoulder(active)
-        val elbow = pose.elbow(active)
-        val wrist = pose.wrist(active)
+        // Lift-specific highlighted segments (with opposite-side fallback if occluded)
+        val hip = pose.hip(active) ?: pose.leftHip ?: pose.rightHip
+        val knee = pose.knee(active) ?: pose.leftKnee ?: pose.rightKnee
+        val shoulder = pose.shoulder(active) ?: pose.leftShoulder ?: pose.rightShoulder
+        val elbow = pose.elbow(active) ?: pose.leftElbow ?: pose.rightElbow
+        val wrist = pose.wrist(active) ?: pose.leftWrist ?: pose.rightWrist
 
         when (result.detectedLift) {
             LiftType.SQUAT, LiftType.AUTO -> {
@@ -277,36 +304,47 @@ class OverlayRenderer(
                     // Horizontal parallel reference line through knee
                     val ky = knee.y * height
                     val kx = knee.x * width
-                    val span = width * 0.18f
+                    val span = width * 0.22f
                     canvas.drawLine(kx - span, ky, kx + span, ky, parallelLinePaint)
 
-                    // Highlight thigh segment color-coded by parallel depth
                     val depth = frame.primaryAngleDeg
                     highlightSegmentPaint.color = when {
-                        depth != null && depth <= -2f -> Color.rgb(74, 222, 128) // green = deep!
-                        depth != null && depth <= 2.5f -> Color.rgb(250, 204, 21) // yellow = borderline
-                        else -> Color.rgb(56, 189, 248) // cyan = standing/descending
+                        depth != null && depth <= -2f -> Color.rgb(74, 222, 128)
+                        depth != null && depth <= 2.5f -> Color.rgb(250, 204, 21)
+                        else -> Color.rgb(56, 189, 248)
                     }
+                    canvas.drawLine(hip.x * width, hip.y * height, knee.x * width, knee.y * height, boneCasingPaint)
                     canvas.drawLine(hip.x * width, hip.y * height, knee.x * width, knee.y * height, highlightSegmentPaint)
                 }
             }
             LiftType.BENCH -> {
                 if (elbow != null && wrist != null) {
-                    // Vertical reference line through elbow to visualize forearm stack
                     val ex = elbow.x * width
                     val ey = elbow.y * height
-                    canvas.drawLine(ex, ey - height * 0.16f, ex, ey + height * 0.04f, parallelLinePaint)
+                    canvas.drawLine(ex, ey - height * 0.18f, ex, ey + height * 0.04f, parallelLinePaint)
                     highlightSegmentPaint.color = Color.rgb(34, 211, 238)
+                    canvas.drawLine(ex, ey, wrist.x * width, wrist.y * height, boneCasingPaint)
                     canvas.drawLine(ex, ey, wrist.x * width, wrist.y * height, highlightSegmentPaint)
                 }
             }
             LiftType.DEADLIFT -> {
                 if (hip != null && shoulder != null) {
                     highlightSegmentPaint.color = Color.rgb(249, 115, 22)
+                    canvas.drawLine(hip.x * width, hip.y * height, shoulder.x * width, shoulder.y * height, boneCasingPaint)
                     canvas.drawLine(hip.x * width, hip.y * height, shoulder.x * width, shoulder.y * height, highlightSegmentPaint)
                 }
             }
         }
+    }
+
+    private fun drawBone(canvas: Canvas, a: Point2D?, b: Point2D?, paint: Paint, withCasing: Boolean) {
+        if (a == null || b == null) return
+        val x1 = a.x * width
+        val y1 = a.y * height
+        val x2 = b.x * width
+        val y2 = b.y * height
+        if (withCasing) canvas.drawLine(x1, y1, x2, y2, boneCasingPaint)
+        canvas.drawLine(x1, y1, x2, y2, paint)
     }
 
     private fun drawSideBones(
@@ -325,66 +363,82 @@ class OverlayRenderer(
         val heel = pose.heel(side)
         val toe = pose.footIndex(side)
 
-        fun bone(a: Point2D?, b: Point2D?) {
-            if (a != null && b != null) {
-                canvas.drawLine(a.x * width, a.y * height, b.x * width, b.y * height, paint)
-            }
-        }
-
-        bone(shoulder, elbow)
-        bone(elbow, wrist)
-        bone(shoulder, hip)
-        bone(hip, knee)
-        bone(knee, ankle)
-        bone(ankle, heel)
-        bone(heel, toe)
+        drawBone(canvas, shoulder, elbow, paint, drawJoints)
+        drawBone(canvas, elbow, wrist, paint, drawJoints)
+        drawBone(canvas, shoulder, hip, paint, drawJoints)
+        drawBone(canvas, hip, knee, paint, drawJoints)
+        drawBone(canvas, knee, ankle, paint, drawJoints)
+        drawBone(canvas, ankle, heel, paint, drawJoints)
+        drawBone(canvas, heel, toe, paint, drawJoints)
 
         if (drawJoints) {
             val joints = listOfNotNull(shoulder, elbow, wrist, hip, knee, ankle)
             for (j in joints) {
                 val jx = j.x * width
                 val jy = j.y * height
-                canvas.drawCircle(jx, jy, 6.5f * scale, jointFillPaint)
-                canvas.drawCircle(jx, jy, 6.5f * scale, jointStrokePaint)
+                canvas.drawCircle(jx, jy, 8.0f * scale, jointFillPaint)
+                canvas.drawCircle(jx, jy, 8.0f * scale, jointStrokePaint)
             }
         }
     }
 
     private fun drawAngleCallouts(canvas: Canvas, pose: PoseLandmarks, frame: AnalyzedFrame) {
         val side = result.activeSide
-        val hip = pose.hip(side)
-        val knee = pose.knee(side)
-        val shoulder = pose.shoulder(side)
-        val elbow = pose.elbow(side)
-        val ankle = pose.ankle(side)
+        val hip = pose.hip(side) ?: pose.leftHip ?: pose.rightHip
+        val knee = pose.knee(side) ?: pose.leftKnee ?: pose.rightKnee
+        val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
+        val elbow = pose.elbow(side) ?: pose.leftElbow ?: pose.rightElbow
+        val wrist = pose.wrist(side) ?: pose.leftWrist ?: pose.rightWrist
+        val ankle = pose.ankle(side) ?: pose.leftAnkle ?: pose.rightAnkle
 
         when (result.detectedLift) {
             LiftType.SQUAT, LiftType.AUTO -> {
                 val depth = frame.primaryAngleDeg
                 if (depth != null && hip != null && knee != null) {
                     val midX = ((hip.x + knee.x) * 0.5f) * width
-                    val midY = ((hip.y + knee.y) * 0.5f) * height - 28f * scale
+                    val midY = ((hip.y + knee.y) * 0.5f) * height - 30f * scale
                     val bg = when {
-                        depth <= -2f -> Color.argb(220, 22, 163, 74)
-                        depth <= 2.5f -> Color.argb(220, 202, 138, 4)
-                        else -> Color.argb(210, 30, 41, 59)
+                        depth <= -2f -> Color.argb(230, 22, 163, 74)
+                        depth <= 2.5f -> Color.argb(230, 202, 138, 4)
+                        else -> Color.argb(220, 30, 41, 59)
                     }
-                    drawAnglePill(canvas, midX, midY, PowerliftingAnalyzer.formatSignedDeg(depth), bg)
+                    drawPill(canvas, midX, midY, PowerliftingAnalyzer.formatSignedDeg(depth), bg, calloutTextPaint)
                 }
                 val kneeDeg = frame.kneeAngleDeg
                 if (kneeDeg != null && hip != null && knee != null && ankle != null) {
-                    drawJointArc(canvas, hip, knee, ankle, 30f * scale)
+                    drawJointArc(canvas, hip, knee, ankle, 34f * scale)
+                    drawPill(
+                        canvas,
+                        knee.x * width + 44f * scale,
+                        knee.y * height + 22f * scale,
+                        "${kneeDeg.toInt()}°",
+                        Color.argb(210, 14, 116, 144),
+                        smallPillTextPaint
+                    )
+                }
+                val torsoDeg = frame.secondaryAngleDeg
+                if (torsoDeg != null && hip != null && shoulder != null && torsoDeg > 10f) {
+                    drawPill(
+                        canvas,
+                        ((hip.x + shoulder.x) * 0.5f) * width - 38f * scale,
+                        ((hip.y + shoulder.y) * 0.5f) * height,
+                        "${torsoDeg.toInt()}°",
+                        Color.argb(210, 51, 65, 85),
+                        smallPillTextPaint
+                    )
                 }
             }
             LiftType.BENCH -> {
                 val elbowDeg = frame.primaryAngleDeg
-                if (elbowDeg != null && elbow != null) {
-                    drawAnglePill(
+                if (elbowDeg != null && shoulder != null && elbow != null && wrist != null) {
+                    drawJointArc(canvas, shoulder, elbow, wrist, 32f * scale)
+                    drawPill(
                         canvas,
                         elbow.x * width,
                         elbow.y * height + 36f * scale,
                         "${elbowDeg.toInt()}°",
-                        Color.argb(215, 14, 116, 144)
+                        Color.argb(225, 14, 116, 144),
+                        calloutTextPaint
                     )
                 }
             }
@@ -392,14 +446,12 @@ class OverlayRenderer(
                 val backDeg = frame.primaryAngleDeg
                 if (backDeg != null && hip != null && shoulder != null) {
                     val mx = ((hip.x + shoulder.x) * 0.5f) * width
-                    val my = ((hip.y + shoulder.y) * 0.5f) * height - 24f * scale
-                    drawAnglePill(
-                        canvas,
-                        mx,
-                        my,
-                        "${backDeg.toInt()}°",
-                        Color.argb(215, 194, 65, 12)
-                    )
+                    val my = ((hip.y + shoulder.y) * 0.5f) * height - 26f * scale
+                    drawPill(canvas, mx, my, "${backDeg.toInt()}°", Color.argb(225, 194, 65, 12), calloutTextPaint)
+                }
+                val hipDeg = frame.secondaryAngleDeg
+                if (hipDeg != null && shoulder != null && hip != null && knee != null) {
+                    drawJointArc(canvas, shoulder, hip, knee, 34f * scale)
                 }
             }
         }
@@ -417,19 +469,19 @@ class OverlayRenderer(
         canvas.drawArc(rect, ang1, sweep, false, arcPaint)
     }
 
-    private fun drawAnglePill(canvas: Canvas, cx: Float, cy: Float, text: String, bgColor: Int) {
-        val tw = calloutTextPaint.measureText(text)
-        val padX = 14f * scale
-        val padY = 8f * scale
+    private fun drawPill(canvas: Canvas, cx: Float, cy: Float, text: String, bgColor: Int, textPaint: Paint) {
+        val tw = textPaint.measureText(text)
+        val padX = 12f * scale
+        val padY = 7f * scale
         val halfW = tw * 0.5f + padX
-        val halfH = calloutTextPaint.textSize * 0.55f + padY
-        val clampedX = cx.coerceIn(halfW + 8f, width - halfW - 8f)
-        val clampedY = cy.coerceIn(halfH + 8f, height - halfH - 8f)
+        val halfH = textPaint.textSize * 0.55f + padY
+        val clampedX = cx.coerceIn(halfW + 10f, width - halfW - 10f)
+        val clampedY = cy.coerceIn(halfH + 10f, height - halfH - 10f)
         val rect = RectF(clampedX - halfW, clampedY - halfH, clampedX + halfW, clampedY + halfH)
         badgeFillPaint.color = bgColor
-        canvas.drawRoundRect(rect, 14f * scale, 14f * scale, badgeFillPaint)
-        canvas.drawRoundRect(rect, 14f * scale, 14f * scale, hudBorderPaint)
-        canvas.drawText(text, clampedX, clampedY + calloutTextPaint.textSize * 0.34f, calloutTextPaint)
+        canvas.drawRoundRect(rect, 12f * scale, 12f * scale, badgeFillPaint)
+        canvas.drawRoundRect(rect, 12f * scale, 12f * scale, hudBorderPaint)
+        canvas.drawText(text, clampedX, clampedY + textPaint.textSize * 0.34f, textPaint)
     }
 
     private fun drawHud(canvas: Canvas, frame: AnalyzedFrame) {
@@ -455,40 +507,41 @@ class OverlayRenderer(
             subtitleTextPaint
         )
 
-        // Right side: Live verdict pill or velocity readout
+        // Right side: ALWAYS display live bar velocity & drift (never hidden by verdict badge!)
+        val velStr = String.format(Locale.US, "%.2f %s", abs(frame.velocityMps), AppStrings.unitMps(lang))
+        val velW = velocityValuePaint.measureText(velStr)
+        canvas.drawText(
+            velStr,
+            topRect.right - velW - 20f * scale,
+            topRect.top + 44f * scale,
+            velocityValuePaint
+        )
+        val driftStr = AppStrings.hudDriftLine(frame.barDriftCm, lang)
+        val driftW = subtitleTextPaint.measureText(driftStr)
+        canvas.drawText(
+            driftStr,
+            topRect.right - driftW - 20f * scale,
+            topRect.top + 78f * scale,
+            subtitleTextPaint
+        )
+
+        // Floating Verdict Pill cleanly positioned below top HUD card (does not cover velocity!)
         val verdict = frame.instantVerdict
         if (verdict != null) {
             val label = AppStrings.verdictHudBadge(verdict, lang)
             val bg = when (verdict) {
-                Verdict.GOOD_LIFT -> Color.rgb(22, 163, 74)
-                Verdict.BORDERLINE -> Color.rgb(202, 138, 4)
-                Verdict.NO_LIFT -> Color.rgb(220, 38, 38)
+                Verdict.GOOD_LIFT -> Color.argb(235, 22, 163, 74)
+                Verdict.BORDERLINE -> Color.argb(235, 202, 138, 4)
+                Verdict.NO_LIFT -> Color.argb(235, 220, 38, 38)
             }
-            val bw = 162f * scale
-            val bh = 44f * scale
-            val bx = topRect.right - bw - 18f * scale
-            val by = topRect.top + (topCardHeight - bh) * 0.5f
+            val bw = 170f * scale
+            val bh = 42f * scale
+            val bx = topRect.right - bw
+            val by = topRect.bottom + 10f * scale
             val bRect = RectF(bx, by, bx + bw, by + bh)
             badgeFillPaint.color = bg
             canvas.drawRoundRect(bRect, 14f * scale, 14f * scale, badgeFillPaint)
             canvas.drawText(label, bRect.centerX(), bRect.centerY() + calloutTextPaint.textSize * 0.34f, calloutTextPaint)
-        } else {
-            val velStr = String.format(Locale.US, "%.2f %s", abs(frame.velocityMps), AppStrings.unitMps(lang))
-            val velW = metricValuePaint.measureText(velStr)
-            canvas.drawText(
-                velStr,
-                topRect.right - velW - 20f * scale,
-                topRect.top + 48f * scale,
-                metricValuePaint
-            )
-            val driftStr = AppStrings.hudDriftLine(frame.barDriftCm, lang)
-            val driftW = subtitleTextPaint.measureText(driftStr)
-            canvas.drawText(
-                driftStr,
-                topRect.right - driftW - 20f * scale,
-                topRect.top + 80f * scale,
-                subtitleTextPaint
-            )
         }
 
         // Bottom Telemetry Bar
@@ -524,10 +577,10 @@ class OverlayRenderer(
     }
 
     private fun phaseColor(phase: MovementPhase): Int = when (phase) {
-        MovementPhase.ECCENTRIC -> Color.rgb(34, 211, 238) // Cyan
-        MovementPhase.BOTTOM_PAUSE -> Color.rgb(250, 204, 21) // Yellow
-        MovementPhase.CONCENTRIC -> Color.rgb(249, 115, 22) // Orange
-        MovementPhase.LOCKOUT -> Color.rgb(74, 222, 128) // Green
-        MovementPhase.IDLE -> Color.rgb(148, 163, 184) // Slate
+        MovementPhase.ECCENTRIC -> Color.rgb(34, 211, 238)
+        MovementPhase.BOTTOM_PAUSE -> Color.rgb(250, 204, 21)
+        MovementPhase.CONCENTRIC -> Color.rgb(249, 115, 22)
+        MovementPhase.LOCKOUT -> Color.rgb(74, 222, 128)
+        MovementPhase.IDLE -> Color.rgb(148, 163, 184)
     }
 }

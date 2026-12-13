@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
@@ -529,20 +530,37 @@ private fun ConfigToggles(
         }
 
         Text(AppStrings.overlayOptionsLabel(lang), color = TextSecondary, fontSize = 12.sp)
+        val overlayChipColors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = AccentCyan.copy(alpha = 0.24f),
+            selectedLabelColor = AccentCyan,
+            selectedLeadingIconColor = AccentCyan
+        )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = config.drawBarPath,
                 onClick = { onToggleBarPath(!config.drawBarPath) },
+                leadingIcon = if (config.drawBarPath) {
+                    { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else null,
+                colors = overlayChipColors,
                 label = { Text(AppStrings.chipBarPath(lang)) }
             )
             FilterChip(
                 selected = config.drawSkeleton,
                 onClick = { onToggleSkeleton(!config.drawSkeleton) },
+                leadingIcon = if (config.drawSkeleton) {
+                    { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else null,
+                colors = overlayChipColors,
                 label = { Text(AppStrings.chipSkeleton(lang)) }
             )
             FilterChip(
                 selected = config.drawAngles,
                 onClick = { onToggleAngles(!config.drawAngles) },
+                leadingIcon = if (config.drawAngles) {
+                    { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else null,
+                colors = overlayChipColors,
                 label = { Text(AppStrings.chipAngles(lang)) }
             )
         }

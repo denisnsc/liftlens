@@ -17,10 +17,13 @@ import com.liftlens.app.domain.model.AppStrings
 import java.io.File
 
 /**
- * Handles Telegram-first sharing (annotated MP4 + localized breakdown caption),
+ * Handles Telegram-first sharing (annotated MP4 + Telegram-safe <= 920-char caption),
  * generic Android sharing, clipboard copy, and saving to Gallery (Movies/LiftLens).
  */
 object TelegramShareHelper {
+
+    // Telegram hard-caps media captions at 1024 UTF-8 chars (exceeding it fails with MEDIA_CAPTION_TOO_LONG!).
+    private const val MAX_TELEGRAM_CAPTION_CHARS = 920
 
     private val TELEGRAM_PACKAGES = listOf(
         "org.telegram.messenger",
@@ -44,21 +47,40 @@ object TelegramShareHelper {
         }
     }
 
+    /**
+     * Ensures the caption attached to a shared video never exceeds Telegram's 1024-char limit,
+     * while preserving header, verdict, and key per-rep / summary lines.
+     */
+    fun buildTelegramCaption(fullReport: String, maxChars: Int = MAX_TELEGRAM_CAPTION_CHARS): String {
+        val trimmed = fullReport.trim()
+        if (trimmed.length <= maxChars) return trimmed
+        val cut = trimmed.take(maxChars - 3).substringBeforeLast('\n', trimmed.take(maxChars - 3))
+        return "$cut\n…"
+    }
+
     fun shareToTelegram(
         context: Context,
         videoFile: File,
         reportText: String,
         lang: AppLanguage = AppLanguage.EN
     ) {
+        // Always copy the full unabridged report to clipboard
         copyReportToClipboard(context, reportText, lang, showToast = false)
 
         val uri = fileUri(context, videoFile)
         val installedTelegram = findInstalledTelegramPackage(context)
+        val safeCaption = buildTelegramCaption(reportText)
+
+        if (installedTelegram != null) {
+            runCatching {
+                context.grantUriPermission(installedTelegram, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
 
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "video/mp4"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_TEXT, reportText)
+            putExtra(Intent.EXTRA_TEXT, safeCaption)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             clipData = ClipData.newUri(context.contentResolver, "LiftLens video", uri)
             if (installedTelegram != null) {
@@ -87,10 +109,11 @@ object TelegramShareHelper {
     ) {
         copyReportToClipboard(context, reportText, lang, showToast = false)
         val uri = fileUri(context, videoFile)
+        val safeCaption = buildTelegramCaption(reportText)
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "video/mp4"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_TEXT, reportText)
+            putExtra(Intent.EXTRA_TEXT, safeCaption)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             clipData = ClipData.newUri(context.contentResolver, "LiftLens video", uri)
         }

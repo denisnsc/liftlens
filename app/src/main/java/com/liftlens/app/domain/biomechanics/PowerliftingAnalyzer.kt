@@ -80,8 +80,16 @@ object PowerliftingAnalyzer {
         val cmPerNormY = estimateCmPerNormY(smoothedPoses, activeSide, aspectRatio, config.lifterHeightCm)
         val calibratedFemurNormY = (config.lifterHeightCm * 0.245f) / cmPerNormY
 
+        // 4. Build smoothed bar trajectory (pose anchor + tightly gated visual refinement if close)
         val rawBarPoints = List(n) { i ->
-            rawFrames[i].refinedBarPoint ?: deriveBarAnchor(smoothedPoses[i], detectedLift, activeSide, isFrontView)
+            val poseAnchor = deriveBarAnchor(smoothedPoses[i], detectedLift, activeSide, isFrontView)
+            val refined = rawFrames[i].refinedBarPoint
+            if (refined != null && poseAnchor != null && !isFrontView) {
+                val dist = GeometryUtils.distanceNormY(refined, poseAnchor, aspectRatio)
+                if (dist <= 0.045f) refined else poseAnchor
+            } else {
+                poseAnchor ?: refined
+            }
         }
         val smoothedBarPoints = SignalSmoothing.smoothPoints(rawBarPoints, radius = 2, maxGapFrames = 18)
 

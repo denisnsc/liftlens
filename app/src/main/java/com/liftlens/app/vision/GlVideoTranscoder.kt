@@ -23,12 +23,12 @@ import kotlin.math.min
 /**
  * Pass 2: Hardware-accelerated video transcoder that decodes the source video,
  * composites our powerlifting telemetry Canvas overlay in OpenGL ES,
- * encodes a Telegram-ready H.264 MP4 with exact timestamps, and preserves original audio.
+ * encodes a strictly monotonic, properly interleaved H.264 + AAC MP4 for Telegram.
  */
 object GlVideoTranscoder {
 
     private const val MAX_OUTPUT_LONG_EDGE = 960
-    private const val VIDEO_BITRATE = 4_200_000
+    private const val VIDEO_BITRATE = 3_800_000
 
     suspend fun renderAnnotatedVideo(
         context: Context,
@@ -43,7 +43,6 @@ object GlVideoTranscoder {
         if (outputFile.exists()) outputFile.delete()
 
         val scale = min(1f, MAX_OUTPUT_LONG_EDGE.toFloat() / max(metadata.uprightWidth, metadata.uprightHeight).toFloat())
-        // Round to multiples of 16 for universal hardware H.264 encoder compatibility
         val outW = (((metadata.uprightWidth * scale).toInt() + 8) / 16 * 16).coerceAtLeast(256)
         val outH = (((metadata.uprightHeight * scale).toInt() + 8) / 16 * 16).coerceAtLeast(256)
 
@@ -61,6 +60,9 @@ object GlVideoTranscoder {
         val overlayRenderer = OverlayRenderer(outW, outH, result, config)
         val stMatrix = FloatArray(16)
 
+        val audioCopyBuf = ByteBuffer.allocateDirect(256 * 1024)
+        val audioInfo = MediaCodec.BufferInfo()
+
         try {
             videoExtractor.setDataSource(context, inputUri, null)
             val videoTrackIdx = PoseFrameExtractor.findTrackIndex(videoExtractor, "video/")
@@ -72,15 +74,19 @@ object GlVideoTranscoder {
                 inputVideoFormat.setInteger(MediaFormat.KEY_ROTATION, 0)
             }
 
-            // Check optional audio track to pass through untouched
+            // Only pass through standard AAC audio (universally supported by MP4 & Telegram)
             audioExtractor.setDataSource(context, inputUri, null)
             val audioTrackIdx = PoseFrameExtractor.findTrackIndex(audioExtractor, "audio/")
             val inputAudioFormat = if (audioTrackIdx >= 0) {
-                audioExtractor.selectTrack(audioTrackIdx)
-                audioExtractor.getTrackFormat(audioTrackIdx)
+                val fmt = audioExtractor.getTrackFormat(audioTrackIdx)
+                val audioMime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (audioMime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)) {
+                    audioExtractor.selectTrack(audioTrackIdx)
+                    audioExtractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    fmt
+                } else null
             } else null
 
-            // Configure H.264 hardware encoder
             val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE)
@@ -102,17 +108,54 @@ object GlVideoTranscoder {
             decoder.start()
 
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            muxer.setOrientationHint(0) // Already physically upright
+            muxer.setOrientationHint(0)
 
             var muxerVideoTrack = -1
             var muxerAudioTrack = -1
             var muxerStarted = false
+            var audioDone = inputAudioFormat == null
+            var lastAudioPtsUs = -1L
+            var lastVideoSubmittedPtsUs = -1L
+            var lastVideoMuxedPtsUs = -1L
 
             val decInfo = MediaCodec.BufferInfo()
             val encInfo = MediaCodec.BufferInfo()
             var decInputDone = false
             var decOutputDone = false
             var encOutputDone = false
+
+            // Write interleaved audio samples up to targetPtsUs so MP4 chunks stay properly interleaved
+            fun writeAudioUpTo(targetPtsUs: Long) {
+                if (!muxerStarted || muxerAudioTrack < 0 || audioDone) return
+                while (!audioDone) {
+                    val sampleTime = audioExtractor.sampleTime
+                    if (sampleTime < 0L) {
+                        audioDone = true
+                        break
+                    }
+                    if (targetPtsUs >= 0L && sampleTime > targetPtsUs) break
+
+                    audioCopyBuf.clear()
+                    val sampleSize = audioExtractor.readSampleData(audioCopyBuf, 0)
+                    if (sampleSize < 0) {
+                        audioDone = true
+                        break
+                    }
+                    val safePts = if (lastAudioPtsUs >= 0L && sampleTime <= lastAudioPtsUs) {
+                        lastAudioPtsUs + 1L
+                    } else sampleTime
+                    lastAudioPtsUs = safePts
+
+                    audioInfo.offset = 0
+                    audioInfo.size = sampleSize
+                    audioInfo.presentationTimeUs = safePts
+                    audioInfo.flags = if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else 0
+                    muxer.writeSampleData(muxerAudioTrack, audioCopyBuf, audioInfo)
+                    audioExtractor.advance()
+                }
+            }
 
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) {
@@ -129,6 +172,7 @@ object GlVideoTranscoder {
                             muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
                             if (inputAudioFormat != null) {
                                 muxerAudioTrack = runCatching { muxer.addTrack(inputAudioFormat) }.getOrDefault(-1)
+                                if (muxerAudioTrack < 0) audioDone = true
                             }
                             muxer.start()
                             muxerStarted = true
@@ -139,9 +183,15 @@ object GlVideoTranscoder {
                                 encInfo.size = 0
                             }
                             if (encInfo.size > 0 && muxerStarted) {
+                                if (lastVideoMuxedPtsUs >= 0L && encInfo.presentationTimeUs <= lastVideoMuxedPtsUs) {
+                                    encInfo.presentationTimeUs = lastVideoMuxedPtsUs + 1L
+                                }
+                                lastVideoMuxedPtsUs = encInfo.presentationTimeUs
+
                                 encodedData.position(encInfo.offset)
                                 encodedData.limit(encInfo.offset + encInfo.size)
                                 muxer.writeSampleData(muxerVideoTrack, encodedData, encInfo)
+                                writeAudioUpTo(encInfo.presentationTimeUs)
                             }
                             encoder.releaseOutputBuffer(outIdx, false)
                             if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -186,7 +236,6 @@ object GlVideoTranscoder {
                                 val stAlreadyRotated = abs(stMatrix[1]) > 0.5f || abs(stMatrix[4]) > 0.5f
                                 val effectiveRot = if (stAlreadyRotated) 0 else metadata.rotationDegrees
 
-                                // 1. Draw hardware-decoded video frame upright
                                 compositor.drawVideoFrame(
                                     oesTextureId = decoderSurface.textureId,
                                     stMatrix = stMatrix,
@@ -196,18 +245,23 @@ object GlVideoTranscoder {
                                     viewportHeight = outH
                                 )
 
-                                // 2. Draw telemetry overlay onto reusable Bitmap and composite in GL
                                 overlayRenderer.renderFrame(overlayCanvas, decInfo.presentationTimeUs)
                                 compositor.drawOverlayBitmap(overlayBitmap)
 
-                                // 3. Stamp exact frame timestamp & submit to H.264 encoder
-                                eglContext.setPresentationTimeNs(decInfo.presentationTimeUs * 1000L)
+                                val safeVideoPts = if (lastVideoSubmittedPtsUs >= 0L && decInfo.presentationTimeUs <= lastVideoSubmittedPtsUs) {
+                                    lastVideoSubmittedPtsUs + 1_000L
+                                } else {
+                                    decInfo.presentationTimeUs.coerceAtLeast(0L)
+                                }
+                                lastVideoSubmittedPtsUs = safeVideoPts
+
+                                eglContext.setPresentationTimeNs(safeVideoPts * 1000L)
                                 eglContext.swapBuffers()
 
                                 drainEncoder(endOfStream = false)
 
                                 if (metadata.durationUs > 0L) {
-                                    onProgress((decInfo.presentationTimeUs.toFloat() / metadata.durationUs.toFloat()).coerceIn(0f, 0.95f))
+                                    onProgress((safeVideoPts.toFloat() / metadata.durationUs.toFloat()).coerceIn(0f, 0.95f))
                                 }
                             }
 
@@ -222,9 +276,9 @@ object GlVideoTranscoder {
                 }
             }
 
-            // Copy original audio track verbatim if present
-            if (muxerStarted && muxerAudioTrack >= 0) {
-                copyAudioTrack(audioExtractor, muxer, muxerAudioTrack)
+            // Flush any trailing audio samples
+            if (muxerStarted && muxerAudioTrack >= 0 && !audioDone) {
+                writeAudioUpTo(lastVideoMuxedPtsUs + 500_000L)
             }
 
             onProgress(1f)
@@ -245,29 +299,6 @@ object GlVideoTranscoder {
             runCatching { compositor?.release() }
             runCatching { decoderSurface?.release() }
             runCatching { eglContext?.release() }
-        }
-    }
-
-    private fun copyAudioTrack(
-        audioExtractor: MediaExtractor,
-        muxer: MediaMuxer,
-        muxerAudioTrack: Int
-    ) {
-        val buf = ByteBuffer.allocateDirect(256 * 1024)
-        val info = MediaCodec.BufferInfo()
-        audioExtractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-        while (true) {
-            buf.clear()
-            val sampleSize = audioExtractor.readSampleData(buf, 0)
-            if (sampleSize < 0) break
-            info.offset = 0
-            info.size = sampleSize
-            info.presentationTimeUs = audioExtractor.sampleTime
-            info.flags = if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                MediaCodec.BUFFER_FLAG_KEY_FRAME
-            } else 0
-            muxer.writeSampleData(muxerAudioTrack, buf, info)
-            audioExtractor.advance()
         }
     }
 }
