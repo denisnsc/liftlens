@@ -12,13 +12,25 @@ android {
         applicationId = "com.liftlens.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.1"
+        versionCode = 6
+        versionName = "1.2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -82,4 +94,24 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+// Local desktop preview task: runs the exact production Kotlin PowerliftingAnalyzer on a trace JSON
+tasks.register<JavaExec>("runLocalAnalysis") {
+    dependsOn("compileDebugKotlin", "compileDebugUnitTestKotlin")
+    mainClass.set("com.liftlens.app.tools.LocalAnalysisCli")
+    classpath = files(
+        layout.buildDirectory.dir("tmp/kotlin-classes/debug"),
+        layout.buildDirectory.dir("tmp/kotlin-classes/debugUnitTest"),
+        configurations.getByName("debugUnitTestRuntimeClasspath")
+    )
+    doFirst {
+        val trace = project.findProperty("traceFile")?.toString()
+            ?: error("Pass -PtraceFile=<path>")
+        val out = project.findProperty("outFile")?.toString()
+            ?: error("Pass -PoutFile=<path>")
+        val lift = project.findProperty("lift")?.toString() ?: "AUTO"
+        val lang = project.findProperty("lang")?.toString() ?: "EN"
+        args = listOf(trace, out, lift, lang)
+    }
 }

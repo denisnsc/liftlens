@@ -258,6 +258,185 @@ class HandoffRegressionTest {
         }
     }
 
+    // --- Round 2 P1: Knee outlier with missing neighbors must NEVER pass via interpolation amplification ---
+
+    @Test
+    fun round2_kneeOutlierWithMissingNeighborsMustNotPass() {
+        for (fps in listOf(15, 20, 30, 60)) {
+            val base = buildSquatSequence(listOf(SquatRepSpec(9f)), fps)
+            val center = (fps * 0.6f).toInt() + fps + 2
+            for (missingRadius in listOf(1, 2)) {
+                val frames = base.mapIndexed { i, f ->
+                    val p = requireNotNull(f.pose)
+                    when {
+                        i == center -> {
+                            val k = requireNotNull(p.rightKnee)
+                            f.copy(pose = p.copy(rightKnee = k.copy(y = k.y - 0.06f)))
+                        }
+                        i in (center - missingRadius)..(center + missingRadius) -> {
+                            f.copy(pose = p.copy(rightKnee = null))
+                        }
+                        else -> f
+                    }
+                }
+                for (strict in listOf(true, false)) {
+                    val result = PowerliftingAnalyzer.analyze(
+                        frames, width, height,
+                        AnalysisConfig(selectedLift = LiftType.SQUAT, strictIpfJudgeMode = strict)
+                    )
+                    val rep = result.reps.single()
+                    assertNotEquals(
+                        "fps=$fps missingRadius=$missingRadius strict=$strict depth=${rep.squatDepthDeg}",
+                        Verdict.GOOD_LIFT,
+                        rep.verdict
+                    )
+                    assertNotEquals(Verdict.GOOD_LIFT, result.overallVerdict)
+                }
+            }
+        }
+    }
+
+    // --- Round 2 P1: Whole-phase time-weighted mean concentric velocity includes stalls & requires >=50% coverage ---
+
+    @Test
+    fun round2_meanConcentricVelocityReflectsStallsSampleRateAndCoverage() {
+        // 1. Compare clean ascent vs stalled ascent (same ROM, stall doubles concentric time -> mean velocity drops clearly)
+        val smooth30 = buildLinearAscentSquat(fps = 30, stallFrames = 0)
+        val smooth60 = buildLinearAscentSquat(fps = 60, stallFrames = 0)
+        val stalled30 = buildLinearAscentSquat(fps = 30, stallFrames = 24) // 0.8s mid-ascent stall
+
+        val resSmooth30 = PowerliftingAnalyzer.analyze(smooth30, width, height, AnalysisConfig(selectedLift = LiftType.SQUAT))
+        val resSmooth60 = PowerliftingAnalyzer.analyze(smooth60, width, height, AnalysisConfig(selectedLift = LiftType.SQUAT))
+        val resStalled30 = PowerliftingAnalyzer.analyze(stalled30, width, height, AnalysisConfig(selectedLift = LiftType.SQUAT))
+
+        val mean30 = requireNotNull(resSmooth30.reps.single().meanConcentricVelocityMps)
+        val mean60 = requireNotNull(resSmooth60.reps.single().meanConcentricVelocityMps)
+        val meanStalled = requireNotNull(resStalled30.reps.single().meanConcentricVelocityMps)
+
+        // Equivalent motion at 30fps vs 60fps should agree closely
+        assertEquals("30fps vs 60fps mean concentric speed should match", mean30, mean60, 0.06f)
+        // Stalled ascent must report a meaningfully lower whole-phase mean speed than smooth ascent
+        assertTrue(
+            "Stalled ascent mean ($meanStalled) should be notably lower than smooth ($mean30)",
+            meanStalled < mean30 * 0.72f
+        )
+
+        // 2. Concentric with > 55% missing bar tracking -> velocity must be reported as unavailable (null)
+        val repSeg = resSmooth30.reps.single()
+        val concStart = repSeg.turnaroundFrameIdx
+        val concEnd = repSeg.endFrameIdx
+        val dropStart = concStart + ((concEnd - concStart) * 0.15f).toInt()
+        val dropEnd = concStart + ((concEnd - concStart) * 0.82f).toInt()
+        val brokenFrames = smooth30.mapIndexed { i, f ->
+            if (i in dropStart..dropEnd) f.copy(pose = null) else f
+        }
+        val resBroken = PowerliftingAnalyzer.analyze(brokenFrames, width, height, AnalysisConfig(selectedLift = LiftType.SQUAT))
+        if (resBroken.reps.isNotEmpty()) {
+            assertNull("Mean velocity must be null when >55% of concentric is missing", resBroken.reps[0].meanConcentricVelocityMps)
+            assertNull("Peak velocity must be null when >55% of concentric is missing", resBroken.reps[0].peakConcentricVelocityMps)
+        }
+    }
+
+    // --- Round 2 P2: Video verdict badge never conflicts with final rep verdict ---
+
+    @Test
+    fun round2_videoBadgeNeverContradictsRepVerdict() {
+        for (strict in listOf(true, false)) {
+            val frames = buildSquatSequence(
+                reps = listOf(SquatRepSpec(bottomDepthDeg = +9.0f, singleOutlierDepthDeg = -25.0f)),
+                fps = 30
+            )
+            val res = PowerliftingAnalyzer.analyze(
+                frames, width, height,
+                AnalysisConfig(selectedLift = LiftType.SQUAT, strictIpfJudgeMode = strict)
+            )
+            val rep = res.reps.single()
+            assertEquals(Verdict.NO_LIFT, rep.verdict)
+            for (i in rep.startFrameIdx..rep.endFrameIdx) {
+                val badge = res.frames[i].instantVerdict
+                assertNotEquals(
+                    "Frame $i badge must not show GOOD_LIFT on a NO_LIFT rep (strict=$strict)",
+                    Verdict.GOOD_LIFT,
+                    badge
+                )
+            }
+        }
+    }
+
+    // --- Bench regression: wrist-below-shoulder glitch + sitting up off bench must NOT create fake reps ---
+
+    @Test
+    fun benchWristGlitchAndSitUpDoNotCreateFakeReps() {
+        val fps = 20
+        val dtUs = 1_000_000L / fps
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+
+        fun addBench(progress: Float, wristGlitch: Boolean = false, sitUpProgress: Float = 0f) {
+            val shY = 0.64f - 0.22f * sitUpProgress
+            val hipY = 0.58f
+            val baseWristY = 0.49f + 0.09f * progress + 0.10f * sitUpProgress
+            val lwY = if (wristGlitch) 0.72f else baseWristY
+            val rwY = if (wristGlitch) 0.69f else baseWristY
+            frames += RawFrameData(
+                timestampUs = idx++ * dtUs,
+                pose = PoseLandmarks(
+                    leftShoulder = Point2D(0.58f, shY),
+                    rightShoulder = Point2D(0.42f, shY),
+                    leftElbow = Point2D(0.62f, shY - 0.05f),
+                    rightElbow = Point2D(0.38f, shY - 0.05f),
+                    leftWrist = Point2D(0.60f, lwY),
+                    rightWrist = Point2D(0.40f, rwY),
+                    leftHip = Point2D(0.55f, hipY),
+                    rightHip = Point2D(0.45f, hipY),
+                    leftKnee = Point2D(0.60f, 0.74f),
+                    rightKnee = Point2D(0.40f, 0.74f)
+                )
+            )
+        }
+
+        // Hold at lockout + brief 3-frame wrist glitch below shoulder/bench level
+        repeat(10) { addBench(0f) }
+        repeat(3) { addBench(0f, wristGlitch = true) }
+        repeat(15) { addBench(0f) }
+
+        // 1 real bench rep: descent (1.0s) + chest pause (0.65s) + press (1.2s)
+        for (k in 1..20) addBench(k / 20f)
+        repeat(13) { addBench(1f) }
+        for (k in 1..24) addBench(1f - k / 24f)
+        repeat(16) { addBench(0f) }
+
+        // Sit up off the bench (shoulders rise 0.64 -> 0.42 while hands drop)
+        for (k in 1..20) addBench(0f, sitUpProgress = k / 20f)
+        repeat(10) { addBench(0f, sitUpProgress = 1f) }
+
+        val res = PowerliftingAnalyzer.analyze(
+            frames, 720, 1280,
+            AnalysisConfig(selectedLift = LiftType.BENCH, strictIpfJudgeMode = true)
+        )
+        assertEquals("Should detect exactly 1 real bench rep (no glitch or sit-up reps)", 1, res.reps.size)
+        assertTrue("Real rep should have chest pause >= 0.45s, got ${res.reps[0].benchPauseSec}", (res.reps[0].benchPauseSec ?: 0f) >= 0.45f)
+    }
+
+    private fun buildLinearAscentSquat(fps: Int, stallFrames: Int): List<RawFrameData> {
+        val dtUs = 1_000_000L / fps
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+        val stand = (fps * 0.5f).toInt()
+        val desc = (fps * 0.9f).toInt()
+        val hold = (fps * 0.15f).toInt().coerceAtLeast(3)
+        val halfAsc = (fps * 0.5f).toInt()
+
+        repeat(stand) { frames += RawFrameData(idx++ * dtUs, makePose(0f, -7f, 0.67f, false)) }
+        for (k in 1..desc) frames += RawFrameData(idx++ * dtUs, makePose(k.toFloat() / desc, -7f, 0.67f, false))
+        repeat(hold) { frames += RawFrameData(idx++ * dtUs, makePose(1f, -7f, 0.67f, false)) }
+        for (k in 1..halfAsc) frames += RawFrameData(idx++ * dtUs, makePose(1f - 0.5f * k / halfAsc, -7f, 0.67f, false))
+        repeat(stallFrames) { frames += RawFrameData(idx++ * dtUs, makePose(0.5f, -7f, 0.67f, false)) }
+        for (k in 1..halfAsc) frames += RawFrameData(idx++ * dtUs, makePose(0.5f - 0.5f * k / halfAsc, -7f, 0.67f, false))
+        repeat(stand) { frames += RawFrameData(idx++ * dtUs, makePose(0f, -7f, 0.67f, false)) }
+        return frames
+    }
+
     // --- Synthetic helper ---
 
     private data class SquatRepSpec(

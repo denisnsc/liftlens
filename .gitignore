@@ -10,13 +10,18 @@ out/
 build/
 app/build/
 .gradle/
+.kotlin/
 captures/
 
 # Local environment & signing secrets
 local.properties
 *.jks
 *.keystore
+!app/debug.keystore
 keystore.properties
+
+# Local preview renders
+preview_out/
 
 # IDE files
 .idea/

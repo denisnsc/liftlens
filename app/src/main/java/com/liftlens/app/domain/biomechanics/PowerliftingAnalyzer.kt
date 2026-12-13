@@ -277,18 +277,9 @@ object PowerliftingAnalyzer {
                 0f
             }
 
-            val liveVerdict = if (detectedLift == LiftType.SQUAT && angles.primaryAngleDeg != null &&
-                (framePhases[i] == MovementPhase.BOTTOM_PAUSE || framePhases[i] == MovementPhase.ECCENTRIC) &&
-                frameInstantVerdicts[i] != Verdict.INSUFFICIENT_DATA
-            ) {
-                when {
-                    angles.primaryAngleDeg <= -2f -> Verdict.GOOD_LIFT
-                    angles.primaryAngleDeg <= 3f -> Verdict.BORDERLINE
-                    else -> frameInstantVerdicts[i]
-                }
-            } else {
-                frameInstantVerdicts[i]
-            }
+            // Keep the video verdict badge strictly consistent with the rep's final filtered verdict
+            // (live instantaneous depth is already shown separately on the thigh angle callout pill).
+            val liveVerdict = frameInstantVerdicts[i]
 
             AnalyzedFrame(
                 timestampUs = timestampsUs[i],
@@ -721,33 +712,51 @@ object PowerliftingAnalyzer {
         if (liftType == LiftType.DEADLIFT) {
             concentricSec = ((timestampsUs[seg.pauseStartIdx] - timestampsUs[seg.startIdx]).coerceAtLeast(0L)) / 1_000_000f
             eccentricSec = ((timestampsUs[seg.endIdx] - timestampsUs[seg.pauseEndIdx]).coerceAtLeast(0L)) / 1_000_000f
-            concentricRange = seg.startIdx..seg.turnaroundIdx
+            concentricRange = seg.startIdx..seg.pauseStartIdx
         } else {
             eccentricSec = ((timestampsUs[seg.pauseStartIdx] - timestampsUs[seg.startIdx]).coerceAtLeast(0L)) / 1_000_000f
             concentricSec = ((timestampsUs[seg.endIdx] - timestampsUs[seg.pauseEndIdx]).coerceAtLeast(0L)) / 1_000_000f
-            concentricRange = seg.turnaroundIdx..seg.endIdx
+            concentricRange = seg.pauseEndIdx..seg.endIdx
         }
 
-        // Compute concentric velocity strictly over VALID velocity samples (no artificial spikes or fabricated zeros)
-        var peakVel = 0f
-        var velSum = 0f
+        // Whole-phase time-weighted mean concentric velocity (includes stalls and brief reversals,
+        // excludes bottom pause and invalid dropout intervals; requires >= 50% valid time coverage).
+        var peakVel = Float.NEGATIVE_INFINITY
+        var weightedVelSum = 0.0
+        var validDurSec = 0.0
         var validVelSamples = 0
-        var positiveVelSamples = 0
-        val concentricCount = (concentricRange.last - concentricRange.first + 1).coerceAtLeast(1)
+        val totalConcentricDurSec = ((timestampsUs[concentricRange.last] - timestampsUs[concentricRange.first]).coerceAtLeast(0L)) / 1_000_000.0
+
         for (i in concentricRange) {
             if (!velSeries.valid[i]) continue
             validVelSamples++
             val v = velSeries.values[i]
-            if (v > 0.03f) {
-                if (v > peakVel) peakVel = v
-                velSum += v
-                positiveVelSamples++
+            if (v > peakVel) peakVel = v
+
+            // Assign time weight strictly within [concentricRange] without crossing long dropout gaps
+            val dtLeft = if (i > concentricRange.first && velSeries.valid[i - 1]) {
+                val d = timestampsUs[i] - timestampsUs[i - 1]
+                if (d in 1L..MAX_VEL_WINDOW_US) d / 2_000_000.0 else 0.0
+            } else 0.0
+            val dtRight = if (i < concentricRange.last && velSeries.valid[i + 1]) {
+                val d = timestampsUs[i + 1] - timestampsUs[i]
+                if (d in 1L..MAX_VEL_WINDOW_US) d / 2_000_000.0 else 0.0
+            } else 0.0
+            val dt = dtLeft + dtRight
+            if (dt > 0.0) {
+                weightedVelSum += v.toDouble() * dt
+                validDurSec += dt
             }
         }
-        val minRequiredValid = if (concentricCount >= 4) max(2, (concentricCount * 0.25f).toInt()) else 1
-        val velocityAvailable = validVelSamples >= minRequiredValid && positiveVelSamples >= 1
+
+        val coverageOk = if (totalConcentricDurSec > 0.05) {
+            (validDurSec / totalConcentricDurSec) >= 0.50
+        } else {
+            validVelSamples >= 2
+        }
+        val velocityAvailable = validVelSamples >= 2 && validDurSec > 0.0 && coverageOk && peakVel > 0.02f
         val peakVelOut: Float? = if (velocityAvailable) peakVel else null
-        val meanVelOut: Float? = if (velocityAvailable) velSum / positiveVelSamples else null
+        val meanVelOut: Float? = if (velocityAvailable) (weightedVelSum / validDurSec).toFloat().coerceAtLeast(0f) else null
 
         val startBar = barPoints[seg.startIdx] ?: barPoints[seg.turnaroundIdx]
         val turnBar = barPoints[seg.turnaroundIdx] ?: startBar
@@ -842,11 +851,11 @@ object PowerliftingAnalyzer {
             }
         }
 
-        // Require temporal support: >= 2 directly observed hip-knee pairs + 3-sample moving median
-        val observedCount = bottomDepthSamples.count { it.directlyObserved }
-        val depthValue: Float? = if (observedCount >= MIN_OBSERVED_DEPTH_SAMPLES) {
-            val smoothedDepths = SignalSmoothing.movingMedian3(bottomDepthSamples.map { it.deg })
-            smoothedDepths.minOrNull()
+        // Require independent temporal support: compute moving median strictly over DIRECTLY OBSERVED
+        // hip-knee pairs so a single bad knee coordinate can never infect adjacent interpolated frames!
+        val observedDepths = bottomDepthSamples.filter { it.directlyObserved }.map { it.deg }
+        val depthValue: Float? = if (observedDepths.size >= MIN_OBSERVED_DEPTH_SAMPLES) {
+            SignalSmoothing.movingMedian3(observedDepths).minOrNull()
         } else {
             null
         }
