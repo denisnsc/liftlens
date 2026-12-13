@@ -57,18 +57,6 @@ internal class OverlayStyles(val width: Int, val height: Int) {
         style = Paint.Style.FILL
     }
 
-    val anchorGreenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(74, 222, 128)
-        strokeWidth = 5.0f * scale
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    val anchorGreenFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(74, 222, 128)
-        style = Paint.Style.FILL
-    }
-
     val barSpanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(195, 224, 242, 254)
         strokeWidth = 4.5f * scale
@@ -225,14 +213,6 @@ internal class OverlayStyles(val width: Int, val height: Int) {
         val jy = pt.y * height
         canvas.drawCircle(jx, jy, radius, fillPaint)
         canvas.drawCircle(jx, jy, radius, jointStrokePaint)
-    }
-
-    fun drawAnchorTick(canvas: Canvas, pt: Point2D, halfWidthPx: Float, dotRadiusPx: Float) {
-        val px = pt.x * width
-        val py = pt.y * height
-        canvas.drawLine(px - halfWidthPx, py, px + halfWidthPx, py, boneCasingPaint)
-        canvas.drawLine(px - halfWidthPx, py, px + halfWidthPx, py, anchorGreenPaint)
-        drawJointDot(canvas, pt, dotRadiusPx, anchorGreenFillPaint)
     }
 
     fun drawJointArc(canvas: Canvas, a: Point2D, b: Point2D, c: Point2D, radius: Float) {

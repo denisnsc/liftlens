@@ -10,13 +10,14 @@ import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
 import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.min
 
 /**
  * Bench Press video overlay:
- * - No distracting lower-body/torso spiderweb skeleton.
- * - Highlights forearms, amber elbow markers, cyan wrist markers, and level barbell span.
- * - Shows calm minimal IPF anchor ticks for hip contact on bench and foot placement on floor.
+ * - In PROFILE view: draws the full active-side anatomical skeleton (arm, torso, hip, leg, foot)
+ *   with highlighted forearm and vertical forearm guide.
+ * - In FRONT / 3/4 view: draws clean anatomical joints & segments on both sides —
+ *   highlighted forearms (elbow -> wrist) + level barbell span, and left/right leg joints
+ *   (hip -> knee -> ankle) to inspect hip contact and foot stance without crossbars over the torso.
  */
 internal object BenchOverlay {
 
@@ -37,11 +38,10 @@ internal object BenchOverlay {
         }
 
         if (cameraView == CameraView.PROFILE) {
-            val shoulder = pose.shoulder(activeSide) ?: pose.leftShoulder ?: pose.rightShoulder
+            styles.drawFullBodySkeleton(canvas, pose, activeSide)
+
             val elbow = pose.elbow(activeSide) ?: pose.leftElbow ?: pose.rightElbow
             val wrist = pose.wrist(activeSide) ?: pose.leftWrist ?: pose.rightWrist
-
-            styles.drawBone(canvas, shoulder, elbow, styles.bonePaintActive, withCasing = true)
             if (isValidForearm(elbow, wrist)) {
                 val ex = elbow!!.x * styles.width
                 val ey = elbow.y * styles.height
@@ -49,20 +49,35 @@ internal object BenchOverlay {
                 styles.highlightSegmentPaint.color = Color.rgb(34, 211, 238)
                 canvas.drawLine(ex, ey, wrist!!.x * styles.width, wrist.y * styles.height, styles.boneCasingPaint)
                 canvas.drawLine(ex, ey, wrist.x * styles.width, wrist.y * styles.height, styles.highlightSegmentPaint)
+                styles.drawJointDot(canvas, elbow, 9.5f * styles.scale, styles.elbowJointFillPaint)
+                styles.drawJointDot(canvas, wrist, 8.0f * styles.scale, styles.jointFillPaint)
             }
-            if (shoulder != null) styles.drawJointDot(canvas, shoulder, 8.0f * styles.scale, styles.jointFillPaint)
-            if (elbow != null) styles.drawJointDot(canvas, elbow, 10.0f * styles.scale, styles.elbowJointFillPaint)
-            if (wrist != null) styles.drawJointDot(canvas, wrist, 8.5f * styles.scale, styles.jointFillPaint)
-
-            val hip = pose.hip(activeSide) ?: pose.leftHip ?: pose.rightHip
-            if (hip != null) styles.drawAnchorTick(canvas, hip, 26f * styles.scale, 6.0f * styles.scale)
-
-            val ankle = pose.ankle(activeSide) ?: pose.leftAnkle ?: pose.rightAnkle
-            if (ankle != null) styles.drawAnchorTick(canvas, ankle, 20f * styles.scale, 5.5f * styles.scale)
             return
         }
 
-        // Front / 3/4 view
+        // Front / 3/4 view:
+        // 1. Clean anatomical leg skeleton on real left/right joints (hip -> knee -> ankle)
+        //    so hip position on bench and foot stance stay visible without any midpoint/crotch dot.
+        fun isValidLegBone(upper: Point2D?, lower: Point2D?): Boolean {
+            if (upper == null || lower == null) return false
+            if (lower.y < upper.y - 0.03f) return false
+            return hypot(lower.x - upper.x, lower.y - upper.y) <= 0.34f
+        }
+
+        for ((hip, knee, ankle) in listOf(
+            Triple(pose.leftHip, pose.leftKnee, pose.leftAnkle),
+            Triple(pose.rightHip, pose.rightKnee, pose.rightAnkle)
+        )) {
+            val thighOk = isValidLegBone(hip, knee)
+            val shinOk = isValidLegBone(knee, ankle)
+            if (thighOk) styles.drawBone(canvas, hip, knee, styles.bonePaintActive, withCasing = true)
+            if (shinOk) styles.drawBone(canvas, knee, ankle, styles.bonePaintActive, withCasing = true)
+            if (thighOk && hip != null) styles.drawJointDot(canvas, hip, 7.0f * styles.scale, styles.jointFillPaint)
+            if ((thighOk || shinOk) && knee != null) styles.drawJointDot(canvas, knee, 7.0f * styles.scale, styles.jointFillPaint)
+            if (shinOk && ankle != null) styles.drawJointDot(canvas, ankle, 7.0f * styles.scale, styles.jointFillPaint)
+        }
+
+        // 2. Highlighted forearms, elbows, wrists & level barbell span
         val lw = pose.leftWrist
         val rw = pose.rightWrist
         val le = pose.leftElbow
@@ -82,23 +97,6 @@ internal object BenchOverlay {
             canvas.drawLine(el.x * styles.width, el.y * styles.height, wr.x * styles.width, wr.y * styles.height, styles.highlightSegmentPaint)
             styles.drawJointDot(canvas, el, 10.0f * styles.scale, styles.elbowJointFillPaint)
             styles.drawJointDot(canvas, wr, 8.0f * styles.scale, styles.jointFillPaint)
-        }
-
-        val hipCenter = when {
-            pose.leftHip != null && pose.rightHip != null -> Point2D(
-                (pose.leftHip.x + pose.rightHip.x) * 0.5f,
-                (pose.leftHip.y + pose.rightHip.y) * 0.5f,
-                min(pose.leftHip.confidence, pose.rightHip.confidence)
-            )
-            else -> pose.leftHip ?: pose.rightHip
-        }
-        if (hipCenter != null) {
-            styles.drawAnchorTick(canvas, hipCenter, 30f * styles.scale, 6.0f * styles.scale)
-        }
-
-        for (ankle in listOfNotNull(pose.leftAnkle, pose.rightAnkle)) {
-            if (hipCenter != null && ankle.y < hipCenter.y + 0.03f) continue
-            styles.drawAnchorTick(canvas, ankle, 20f * styles.scale, 5.5f * styles.scale)
         }
     }
 

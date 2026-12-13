@@ -1,8 +1,9 @@
 """
-Local desktop preview runner for LiftLens.
-Runs BlazePose Heavy (with tight ROI spotter guard) + the EXACT production Kotlin
-PowerliftingAnalyzer via Gradle, then renders an annotated MP4 video and text report
-into `preview_out/` so you can inspect results right on your PC.
+Local desktop preview runner for LiftLens (1-to-1 visual parity with Android OverlayRenderer).
+Runs BlazePose Heavy (~22 fps, spotter-guard + bench upper-body ROI) + the EXACT production
+Kotlin PowerliftingAnalyzer via Gradle (`:app:runLocalAnalysis`), then renders the full
+glowing bar path, lift-specific skeleton, angle arcs, callout pills, and localized HUD into
+`preview_out/`.
 
 Usage:
     python tools/preview_video.py "samples/squat_front.mp4" --lift AUTO --lang RU
@@ -13,7 +14,6 @@ import json
 import math
 import os
 import subprocess
-import sys
 import urllib.request
 import cv2
 import mediapipe as mp
@@ -33,6 +33,7 @@ LM_MAP = {
     "leftAnkle": 27, "rightAnkle": 28, "leftHeel": 29, "rightHeel": 30,
     "leftFootIndex": 31, "rightFootIndex": 32,
 }
+ARM_KEYS = {"leftShoulder", "rightShoulder", "leftElbow", "rightElbow", "leftWrist", "rightWrist"}
 
 PHASE_COLORS = {
     "ECCENTRIC": (34, 211, 238),
@@ -55,9 +56,6 @@ def ensure_model():
     if not os.path.exists(MODEL_PATH):
         print("Downloading BlazePose Heavy model...")
         urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-
-
-ARM_KEYS = {"leftShoulder", "rightShoulder", "leftElbow", "rightElbow", "leftWrist", "rightWrist"}
 
 
 def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
@@ -135,7 +133,8 @@ def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    stride = max(1, int(round(fps / 18.0)))
+    # Match Android PoseFrameExtractor MIN_ANALYSIS_INTERVAL_US = 45ms (~22 fps)
+    min_interval_us = 45_000
 
     det_video = make_det(mp.tasks.vision.RunningMode.VIDEO)
     det_roi = make_det(mp.tasks.vision.RunningMode.IMAGE)
@@ -146,14 +145,16 @@ def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
     locked_cx = None
     locked_count = 0
     spotter_x = None
+    last_ts_us = -1
     idx = 0
 
     while True:
         ret, frame = cap.read()
         if not ret:
             break
-        if idx % stride == 0:
-            ts_us = int((idx / fps) * 1_000_000)
+        ts_us = int((idx / fps) * 1_000_000)
+        if last_ts_us < 0 or (ts_us - last_ts_us) >= min_interval_us:
+            last_ts_us = ts_us
             scale = min(1.0, 720.0 / max(w, h))
             sw, sh = int(w * scale), int(h * scale)
             rgb = cv2.cvtColor(cv2.resize(frame, (sw, sh)), cv2.COLOR_BGR2RGB)
@@ -190,7 +191,6 @@ def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
                     r2 = det_roi.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
                     if r2.pose_landmarks:
                         p2 = to_dict(r2.pose_landmarks[0], rx0, ry0, rx1 - rx0, ry1 - ry0, sw, sh, bench_arm_presence=is_bench)
-                        # Upper-body bench crop clips legs/feet -> never emit hallucinated knees/ankles from it
                         if is_bench:
                             for lk in ["leftAnkle", "rightAnkle", "leftHeel", "rightHeel", "leftFootIndex", "rightFootIndex", "leftKnee", "rightKnee"]:
                                 p2.pop(lk, None)
@@ -199,7 +199,6 @@ def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
                             if jumped:
                                 p, cx = p2, cx2
                             elif bench_arm_score(p2) > bench_arm_score(p):
-                                # Merge clean upper-body ROI arms with full-frame unclipped hips & feet
                                 merged = dict(p) if p else {}
                                 for ak in ARM_KEYS:
                                     if ak in p2:
@@ -215,7 +214,6 @@ def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
                 elif abs(cx - locked_cx) <= 0.18 and not (is_bench and jumped):
                     locked_cx = locked_cx * 0.90 + cx * 0.10
                     nb = pose_bbox(p)
-                    # Keep full vertical envelope so bench upper-body crop doesn't shrink locked_bbox
                     if is_bench and nb[3] < locked_bbox[3] - 0.08:
                         nb = (nb[0], nb[1], nb[2], locked_bbox[3])
                     locked_bbox = tuple(locked_bbox[i] * 0.9 + nb[i] * 0.1 for i in range(4))
@@ -250,11 +248,81 @@ def run_kotlin_analyzer(trace_path: str, result_path: str, lift: str, lang: str)
     subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True)
 
 
-def load_font(size: int):
-    for cand in [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\arialbd.ttf", r"C:\Windows\Fonts\arial.ttf"]:
+def load_font(size: int, bold: bool = True):
+    cands = (
+        [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\arialbd.ttf"]
+        if bold else
+        [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"]
+    )
+    for cand in cands:
         if os.path.exists(cand):
             return ImageFont.truetype(cand, size)
     return ImageFont.load_default()
+
+
+def draw_dashed_line(draw, x1, y1, x2, y2, fill, width, dash=12, gap=10):
+    dist = math.hypot(x2 - x1, y2 - y1)
+    if dist < 1:
+        return
+    ux, uy = (x2 - x1) / dist, (y2 - y1) / dist
+    cur = 0.0
+    while cur < dist:
+        end = min(dist, cur + dash)
+        draw.line(
+            [(x1 + ux * cur, y1 + uy * cur), (x1 + ux * end, y1 + uy * end)],
+            fill=fill,
+            width=width
+        )
+        cur += dash + gap
+
+
+def draw_pill(draw, cx, cy, text, bg_rgba, font, sc, out_w, out_h):
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    pad_x, pad_y = 12 * sc, 7 * sc
+    hw, hh = tw * 0.5 + pad_x, th * 0.5 + pad_y
+    cx = max(hw + 10, min(out_w - hw - 10, cx))
+    cy = max(hh + 10, min(out_h - hh - 10, cy))
+    draw.rounded_rectangle(
+        [(cx - hw, cy - hh), (cx + hw, cy + hh)],
+        radius=int(12 * sc),
+        fill=bg_rgba,
+        outline=(148, 163, 184, 125),
+        width=max(1, int(1.8 * sc)),
+    )
+    draw.text((cx - tw * 0.5 - bbox[0], cy - th * 0.5 - bbox[1]), text, fill=(255, 255, 255, 255), font=font)
+
+
+def draw_joint_arc(draw, a, b, c, radius, out_w, out_h, sc):
+    bx, by = b[0] * out_w, b[1] * out_h
+    a1 = math.degrees(math.atan2(a[1] * out_h - by, a[0] * out_w - bx))
+    a2 = math.degrees(math.atan2(c[1] * out_h - by, c[0] * out_w - bx))
+    sweep = a2 - a1
+    while sweep > 180:
+        sweep -= 360
+    while sweep < -180:
+        sweep += 360
+    start, end = (a1, a1 + sweep) if sweep >= 0 else (a1 + sweep, a1)
+    draw.arc(
+        [(bx - radius, by - radius), (bx + radius, by + radius)],
+        start=start,
+        end=end,
+        fill=(34, 211, 238, 235),
+        width=max(2, int(4.2 * sc)),
+    )
+
+
+def format_signed_deg(deg: float) -> str:
+    sign = "+" if deg > 0.05 else ""
+    return f"{sign}{deg:.1f}°"
+
+
+def open_video_writer(out_mp4: str, fps: float, out_w: int, out_h: int):
+    for fourcc_str in ("avc1", "H264", "mp4v"):
+        writer = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*fourcc_str), fps, (out_w, out_h))
+        if writer.isOpened():
+            return writer
+    return cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_w, out_h))
 
 
 def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
@@ -267,29 +335,37 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
     active_side = res["activeSide"]
     camera_view = res.get("cameraView", "PROFILE")
     lift = res["detectedLift"]
+    lift_label = res.get("liftLabel", lift)
+    unit_mps = res.get("unitMps", "m/s")
 
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     scale_out = min(1.0, 960.0 / max(src_w, src_h))
-    out_w = int(src_w * scale_out) // 2 * 2
-    out_h = int(src_h * scale_out) // 2 * 2
+    out_w = ((int(src_w * scale_out) + 8) // 16) * 16
+    out_h = ((int(src_h * scale_out) + 8) // 16) * 16
+    out_w = max(256, out_w)
+    out_h = max(256, out_h)
     sc = min(out_w, out_h) / 720.0
+    aspect = out_w / max(1, out_h)
 
-    font_title = load_font(max(14, int(24 * sc)))
-    font_sub = load_font(max(12, int(18 * sc)))
-    font_pill = load_font(max(12, int(20 * sc)))
+    font_title = load_font(max(14, int(26 * sc)), bold=True)
+    font_sub = load_font(max(12, int(20 * sc)), bold=False)
+    font_vel = load_font(max(15, int(28 * sc)), bold=True)
+    font_callout = load_font(max(13, int(23 * sc)), bold=True)
+    font_small = load_font(max(11, int(19 * sc)), bold=True)
 
-    writer = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_w, out_h))
+    writer = open_video_writer(out_mp4, fps, out_w, out_h)
     idx = 0
+
     while True:
         ret, frame = cap.read()
         if not ret:
             break
         ts_us = int((idx / fps) * 1_000_000)
         if out_w != src_w or out_h != src_h:
-            frame = cv2.resize(frame, (out_w, out_h))
+            frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
 
         pil = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGBA")
         overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
@@ -312,15 +388,17 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                         if b:
                             pts.append((b[0] * out_w, b[1] * out_h))
                     if len(pts) >= 2:
-                        draw.line(pts, fill=(203, 213, 225, 95), width=max(2, int(4 * sc)))
+                        draw.line(pts, fill=(203, 213, 225, 95), width=max(2, int(4.2 * sc)))
 
-            # 2. Active rep bar path + plumb line
+            # 2. Active rep dashed plumb line + glowing dual-layer bar trajectory
             active_rep = next((r for r in reps if r["repNumber"] == fr["rep"]), None)
             if active_rep:
                 s_bar = frames[active_rep["startFrameIdx"]]["bar"]
                 if s_bar:
                     rx = s_bar[0] * out_w
-                    draw.line([(rx, out_h * 0.12), (rx, out_h * 0.88)], fill=(226, 232, 240, 140), width=max(1, int(2 * sc)))
+                    top_y = max(out_h * 0.12, s_bar[1] * out_h - out_h * 0.12)
+                    bot_y = min(out_h * 0.88, s_bar[1] * out_h + out_h * 0.45)
+                    draw_dashed_line(draw, rx, top_y, rx, bot_y, (226, 232, 240, 175), max(1, int(2.8 * sc)), int(12 * sc), int(10 * sc))
                 prev_b = None
                 prev_t = -1
                 for i in range(active_rep["startFrameIdx"], pos + 1):
@@ -332,23 +410,69 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                         jump = math.hypot(b[0] - prev_b[0], b[1] - prev_b[1])
                         if jump <= 0.09 and (frames[i]["t"] - prev_t) <= 250_000:
                             col = PHASE_COLORS.get(frames[i]["phase"], (34, 211, 238))
-                            draw.line([(prev_b[0] * out_w, prev_b[1] * out_h), (b[0] * out_w, b[1] * out_h)], fill=col + (240,), width=max(3, int(6 * sc)))
+                            seg = [(prev_b[0] * out_w, prev_b[1] * out_h), (b[0] * out_w, b[1] * out_h)]
+                            draw.line(seg, fill=col + (95,), width=max(5, int(14 * sc)))
+                            draw.line(seg, fill=col + (245,), width=max(3, int(6.2 * sc)))
                     prev_b = b
                     prev_t = frames[i]["t"]
 
-            # 3. Skeleton / Lift-specific anatomy overlay (mirrors OverlayRenderer.kt)
+            # 3. Current bar reticle + live speed pill next to bar
+            if fr["bar"]:
+                bx, by = fr["bar"][0] * out_w, fr["bar"][1] * out_h
+                col = PHASE_COLORS.get(fr["phase"], (34, 211, 238))
+                r_halo = max(9, int(20 * sc))
+                r_core = max(5, int(9.5 * sc))
+                draw.ellipse([(bx - r_halo, by - r_halo), (bx + r_halo, by + r_halo)], fill=col + (105,))
+                draw.ellipse([(bx - r_core, by - r_core), (bx + r_core, by + r_core)], fill=col + (250,), outline=(255, 255, 255, 255), width=max(2, int(2.6 * sc)))
+                if fr["vel"] is not None and abs(fr["vel"]) >= 0.06:
+                    draw_pill(draw, bx + 68 * sc, by - 26 * sc, f"{abs(fr['vel']):.2f} {unit_mps}", (15, 23, 42, 215), font_small, sc, out_w, out_h)
+
+            # 4. Lift-specific skeleton & angle overlays (exact mirror of Squat/Bench/DeadliftOverlay.kt)
             pose = fr["pose"]
             if pose:
-                def bone(a, b, col, w_px):
-                    draw.line([(a[0] * out_w, a[1] * out_h), (b[0] * out_w, b[1] * out_h)], fill=(10, 14, 20, 185), width=w_px + 4)
-                    draw.line([(a[0] * out_w, a[1] * out_h), (b[0] * out_w, b[1] * out_h)], fill=col, width=w_px)
+                def bone(a, b, col, w_px, casing=True):
+                    seg = [(a[0] * out_w, a[1] * out_h), (b[0] * out_w, b[1] * out_h)]
+                    if casing:
+                        draw.line(seg, fill=(10, 14, 20, 175), width=w_px + max(3, int(4.3 * sc)))
+                    draw.line(seg, fill=col, width=w_px)
 
                 def jdot(pt, r_px, col):
                     px, py = pt[0] * out_w, pt[1] * out_h
-                    draw.ellipse([(px - r_px, py - r_px), (px + r_px, py + r_px)], fill=col, outline=(255, 255, 255, 255), width=max(2, int(2.5 * sc)))
+                    draw.ellipse([(px - r_px, py - r_px), (px + r_px, py + r_px)], fill=col, outline=(255, 255, 255, 255), width=max(2, int(2.6 * sc)))
+
+                def draw_full_body():
+                    if "leftShoulder" in pose and "rightShoulder" in pose:
+                        bone(pose["leftShoulder"], pose["rightShoulder"], (148, 163, 184, 140), max(2, int(3.6 * sc)), casing=False)
+                    if "leftHip" in pose and "rightHip" in pose:
+                        bone(pose["leftHip"], pose["rightHip"], (148, 163, 184, 140), max(2, int(3.6 * sc)), casing=False)
+                    for s_name, is_act in [("left", active_side == "LEFT"), ("right", active_side == "RIGHT")]:
+                        col = (248, 250, 252, 245) if is_act else (148, 163, 184, 140)
+                        bw = max(2, int((5.2 if is_act else 3.6) * sc))
+                        for k1, k2 in [
+                            (f"{s_name}Shoulder", f"{s_name}Elbow"),
+                            (f"{s_name}Elbow", f"{s_name}Wrist"),
+                            (f"{s_name}Shoulder", f"{s_name}Hip"),
+                            (f"{s_name}Hip", f"{s_name}Knee"),
+                            (f"{s_name}Knee", f"{s_name}Ankle"),
+                            (f"{s_name}Ankle", f"{s_name}Heel"),
+                            (f"{s_name}Heel", f"{s_name}FootIndex"),
+                        ]:
+                            if k1 in pose and k2 in pose:
+                                bone(pose[k1], pose[k2], col, bw, casing=is_act)
+                        if is_act:
+                            for jk in [f"{s_name}Shoulder", f"{s_name}Elbow", f"{s_name}Wrist", f"{s_name}Hip", f"{s_name}Knee", f"{s_name}Ankle"]:
+                                if jk in pose:
+                                    jdot(pose[jk], max(4, int(8.0 * sc)), (34, 211, 238, 250))
+
+                pref = "left" if active_side == "LEFT" else "right"
+                hip = pose.get(f"{pref}Hip") or pose.get("leftHip") or pose.get("rightHip")
+                knee = pose.get(f"{pref}Knee") or pose.get("leftKnee") or pose.get("rightKnee")
+                shoulder = pose.get(f"{pref}Shoulder") or pose.get("leftShoulder") or pose.get("rightShoulder")
+                elbow = pose.get(f"{pref}Elbow") or pose.get("leftElbow") or pose.get("rightElbow")
+                wrist = pose.get(f"{pref}Wrist") or pose.get("leftWrist") or pose.get("rightWrist")
+                ankle = pose.get(f"{pref}Ankle") or pose.get("leftAnkle") or pose.get("rightAnkle")
 
                 if lift == "BENCH":
-                    # Clean Bench overlay: NO lower-body/torso skeleton; highlight clean forearms, elbows, wrists & barbell span
                     bar_y = fr["bar"][1] if fr["bar"] else None
 
                     def valid_forearm(e, w_pt):
@@ -361,35 +485,39 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                         return math.hypot(w_pt[0] - e[0], w_pt[1] - e[1]) <= 0.32
 
                     if camera_view == "PROFILE":
-                        s_pref = "left" if active_side == "LEFT" else "right"
-                        sh = pose.get(f"{s_pref}Shoulder") or pose.get("leftShoulder") or pose.get("rightShoulder")
-                        el = pose.get(f"{s_pref}Elbow") or pose.get("leftElbow") or pose.get("rightElbow")
-                        wr = pose.get(f"{s_pref}Wrist") or pose.get("leftWrist") or pose.get("rightWrist")
-                        if sh and el:
-                            bone(sh, el, (248, 250, 252, 240), max(3, int(5 * sc)))
-                        if valid_forearm(el, wr):
-                            bone(el, wr, (34, 211, 238, 245), max(4, int(8 * sc)))
-                        if sh:
-                            jdot(sh, max(5, int(8 * sc)), (34, 211, 238, 240))
-                        if el:
-                            jdot(el, max(6, int(10 * sc)), (250, 204, 21, 245))
-                        if wr:
-                            jdot(wr, max(5, int(8.5 * sc)), (34, 211, 238, 245))
-                        hip_p = pose.get(f"{s_pref}Hip") or pose.get("leftHip") or pose.get("rightHip")
-                        if hip_p:
-                            hx, hy = hip_p[0] * out_w, hip_p[1] * out_h
-                            hw = 26 * sc
-                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
-                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
-                            jdot(hip_p, max(4, int(6 * sc)), (74, 222, 128, 240))
-                        ank_p = pose.get(f"{s_pref}Ankle") or pose.get("leftAnkle") or pose.get("rightAnkle")
-                        if ank_p:
-                            ax, ay = ank_p[0] * out_w, ank_p[1] * out_h
-                            fw_pad = 20 * sc
-                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
-                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
-                            jdot(ank_p, max(4, int(5.5 * sc)), (74, 222, 128, 240))
+                        draw_full_body()
+                        if valid_forearm(elbow, wrist):
+                            ex, ey = elbow[0] * out_w, elbow[1] * out_h
+                            draw_dashed_line(draw, ex, ey - out_h * 0.18, ex, ey + out_h * 0.04, (250, 204, 21, 235), max(2, int(3.6 * sc)), int(10 * sc), int(8 * sc))
+                            bone(elbow, wrist, (34, 211, 238, 250), max(4, int(8.5 * sc)))
+                            jdot(elbow, max(6, int(9.5 * sc)), (250, 204, 21, 250))
+                            jdot(wrist, max(5, int(8.0 * sc)), (34, 211, 238, 250))
+                        if fr["pAng"] is not None and shoulder and elbow and wrist:
+                            draw_joint_arc(draw, shoulder, elbow, wrist, 32 * sc, out_w, out_h, sc)
+                            draw_pill(draw, elbow[0] * out_w, elbow[1] * out_h + 36 * sc, f"{int(fr['pAng'])}°", (14, 116, 144, 225), font_callout, sc, out_w, out_h)
                     else:
+                        # Clean anatomical leg joints (hip -> knee -> ankle, NO crotch dot, NO green bars)
+                        def valid_leg(u, l):
+                            return u is not None and l is not None and l[1] >= u[1] - 0.03 and math.hypot(l[0] - u[0], l[1] - u[1]) <= 0.34
+
+                        for h_pt, k_pt, a_pt in [
+                            (pose.get("leftHip"), pose.get("leftKnee"), pose.get("leftAnkle")),
+                            (pose.get("rightHip"), pose.get("rightKnee"), pose.get("rightAnkle")),
+                        ]:
+                            t_ok = valid_leg(h_pt, k_pt)
+                            s_ok = valid_leg(k_pt, a_pt)
+                            if t_ok:
+                                bone(h_pt, k_pt, (248, 250, 252, 235), max(3, int(5.2 * sc)))
+                            if s_ok:
+                                bone(k_pt, a_pt, (248, 250, 252, 235), max(3, int(5.2 * sc)))
+                            if t_ok and h_pt:
+                                jdot(h_pt, max(4, int(7.0 * sc)), (34, 211, 238, 245))
+                            if (t_ok or s_ok) and k_pt:
+                                jdot(k_pt, max(4, int(7.0 * sc)), (34, 211, 238, 245))
+                            if s_ok and a_pt:
+                                jdot(a_pt, max(4, int(7.0 * sc)), (34, 211, 238, 245))
+
+                        # Highlighted forearms, elbows, wrists & level barbell span
                         lw, rw = pose.get("leftWrist"), pose.get("rightWrist")
                         le, re = pose.get("leftElbow"), pose.get("rightElbow")
                         l_ok, r_ok = valid_forearm(le, lw), valid_forearm(re, rw)
@@ -398,86 +526,80 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                         for el, wr in [(le, lw), (re, rw)]:
                             if not valid_forearm(el, wr):
                                 continue
-                            bone(el, wr, (34, 211, 238, 245), max(4, int(8.5 * sc)))
-                            jdot(el, max(6, int(10.0 * sc)), (250, 204, 21, 245))
-                            jdot(wr, max(5, int(8.0 * sc)), (34, 211, 238, 245))
+                            bone(el, wr, (34, 211, 238, 250), max(4, int(8.5 * sc)))
+                            jdot(el, max(6, int(10.0 * sc)), (250, 204, 21, 250))
+                            jdot(wr, max(5, int(8.0 * sc)), (34, 211, 238, 250))
+                            dx = (wr[0] - el[0]) * aspect
+                            dy = el[1] - wr[1]
+                            if dy > 1e-4:
+                                tilt = abs(math.degrees(math.atan2(dx, dy)))
+                                if tilt <= 60:
+                                    off_x = -36 * sc if el[0] < 0.5 else 36 * sc
+                                    draw_pill(draw, el[0] * out_w + off_x, el[1] * out_h + 6 * sc, f"{int(tilt)}°", (14, 116, 144, 215), font_small, sc, out_w, out_h)
 
-                        # Calm hip-contact bench-seat tick
-                        lh, rh = pose.get("leftHip"), pose.get("rightHip")
-                        hip_c = ((lh[0] + rh[0]) * 0.5, (lh[1] + rh[1]) * 0.5) if (lh and rh) else (lh or rh)
-                        if hip_c:
-                            hx, hy = hip_c[0] * out_w, hip_c[1] * out_h
-                            hw = 30 * sc
-                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
-                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
-                            jdot(hip_c, max(4, int(6 * sc)), (74, 222, 128, 240))
+                elif lift == "DEADLIFT":
+                    draw_full_body()
+                    if hip and shoulder:
+                        bone(hip, shoulder, (249, 115, 22, 250), max(4, int(8.5 * sc)))
+                        if fr["pAng"] is not None:
+                            mx = ((hip[0] + shoulder[0]) * 0.5) * out_w
+                            my = ((hip[1] + shoulder[1]) * 0.5) * out_h - 26 * sc
+                            draw_pill(draw, mx, my, f"{int(fr['pAng'])}°", (194, 65, 12, 225), font_callout, sc, out_w, out_h)
+                    if fr["sAng"] is not None and shoulder and hip and knee:
+                        draw_joint_arc(draw, shoulder, hip, knee, 34 * sc, out_w, out_h, sc)
 
-                        # Calm foot-placement ground pads
-                        for ak in ["leftAnkle", "rightAnkle"]:
-                            ank = pose.get(ak)
-                            if not ank:
-                                continue
-                            if hip_c and ank[1] < hip_c[1] + 0.03:
-                                continue
-                            ax, ay = ank[0] * out_w, ank[1] * out_h
-                            fw_pad = 20 * sc
-                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
-                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
-                            jdot(ank, max(4, int(5.5 * sc)), (74, 222, 128, 240))
-                else:
-                    def bone_k(k1, k2, col, w_px):
-                        if k1 in pose and k2 in pose:
-                            bone(pose[k1], pose[k2], col, w_px)
+                else:  # SQUAT / AUTO
+                    draw_full_body()
+                    depth = fr["pAng"]
+                    if hip and knee:
+                        kx, ky = knee[0] * out_w, knee[1] * out_h
+                        span = out_w * 0.22
+                        draw_dashed_line(draw, kx - span, ky, kx + span, ky, (250, 204, 21, 235), max(2, int(3.6 * sc)), int(10 * sc), int(8 * sc))
+                        seg_col = (74, 222, 128, 250) if (depth is not None and depth <= -2.0) else ((250, 204, 21, 250) if (depth is not None and depth <= 2.5) else (56, 189, 248, 250))
+                        bone(hip, knee, seg_col, max(4, int(8.5 * sc)))
+                        if depth is not None:
+                            mid_x = ((hip[0] + knee[0]) * 0.5) * out_w
+                            mid_y = ((hip[1] + knee[1]) * 0.5) * out_h - 30 * sc
+                            bg = (22, 163, 74, 230) if depth <= -2.0 else ((202, 138, 4, 230) if depth <= 2.5 else (30, 41, 59, 220))
+                            draw_pill(draw, mid_x, mid_y, format_signed_deg(depth), bg, font_callout, sc, out_w, out_h)
+                    if fr["kAng"] is not None and hip and knee and ankle:
+                        draw_joint_arc(draw, hip, knee, ankle, 34 * sc, out_w, out_h, sc)
+                        draw_pill(draw, knee[0] * out_w + 44 * sc, knee[1] * out_h + 22 * sc, f"{int(fr['kAng'])}°", (14, 116, 144, 210), font_small, sc, out_w, out_h)
+                    if fr["sAng"] is not None and hip and shoulder and fr["sAng"] > 10:
+                        draw_pill(draw, ((hip[0] + shoulder[0]) * 0.5) * out_w - 38 * sc, ((hip[1] + shoulder[1]) * 0.5) * out_h, f"{int(fr['sAng'])}°", (51, 65, 85, 210), font_small, sc, out_w, out_h)
 
-                    bone_k("leftShoulder", "rightShoulder", (148, 163, 184, 150), max(2, int(3 * sc)))
-                    bone_k("leftHip", "rightHip", (148, 163, 184, 150), max(2, int(3 * sc)))
-                    for side_name, is_act in [("left", active_side == "LEFT"), ("right", active_side == "RIGHT")]:
-                        col = (248, 250, 252, 240) if is_act else (148, 163, 184, 130)
-                        bw = max(2, int((5 if is_act else 3) * sc))
-                        bone_k(f"{side_name}Shoulder", f"{side_name}Elbow", col, bw)
-                        bone_k(f"{side_name}Elbow", f"{side_name}Wrist", col, bw)
-                        bone_k(f"{side_name}Shoulder", f"{side_name}Hip", col, bw)
-                        bone_k(f"{side_name}Hip", f"{side_name}Knee", col, bw)
-                        bone_k(f"{side_name}Knee", f"{side_name}Ankle", col, bw)
-                        if is_act:
-                            for jk in [f"{side_name}Shoulder", f"{side_name}Hip", f"{side_name}Knee", f"{side_name}Ankle"]:
-                                if jk in pose:
-                                    jdot(pose[jk], max(4, int(7 * sc)), (34, 211, 238, 240))
+            # 5. Top HUD card + floating localized verdict pill + localized bottom bar
+            m = int(18 * sc)
+            th = int(104 * sc)
+            draw.rounded_rectangle([(m, m), (out_w - m, m + th)], radius=int(20 * sc), fill=(13, 17, 23, 198), outline=(148, 163, 184, 125), width=max(1, int(1.8 * sc)))
 
-            # 4. Current bar reticle
-            if fr["bar"]:
-                bx, by = fr["bar"][0] * out_w, fr["bar"][1] * out_h
-                col = PHASE_COLORS.get(fr["phase"], (34, 211, 238))
-                r_px = max(5, int(9 * sc))
-                draw.ellipse([(bx - r_px, by - r_px), (bx + r_px, by + r_px)], fill=col + (240,), outline=(255, 255, 255, 255), width=2)
+            draw.text((m + int(20 * sc), m + int(14 * sc)), lift_label, fill=(255, 255, 255, 255), font=font_title)
+            draw.text((m + int(20 * sc), m + int(54 * sc)), fr.get("hudRep", ""), fill=(203, 213, 225, 255), font=font_sub)
 
-            # 5. Top HUD + Verdict + Bottom bar
-            m = int(16 * sc)
-            th = int(92 * sc)
-            draw.rounded_rectangle([(m, m), (out_w - m, m + th)], radius=int(16 * sc), fill=(13, 17, 23, 200), outline=(148, 163, 184, 130), width=2)
-            rep_lbl = f"Rep {fr['rep']}/{len(reps)} • {fr['phase']}" if fr["rep"] else f"Reps: {len(reps)} • {fr['phase']}"
-            draw.text((m + int(16 * sc), m + int(12 * sc)), lift, fill=(255, 255, 255, 255), font=font_title)
-            draw.text((m + int(16 * sc), m + int(48 * sc)), rep_lbl, fill=(203, 213, 225, 255), font=font_sub)
+            vel_txt = f"{abs(fr['vel']):.2f} {unit_mps}" if fr["vel"] is not None else "—"
+            vb = draw.textbbox((0, 0), vel_txt, font=font_vel)
+            draw.text((out_w - m - int(20 * sc) - (vb[2] - vb[0]), m + int(16 * sc)), vel_txt, fill=(34, 211, 238, 255), font=font_vel)
 
-            vel_txt = f"{abs(fr['vel']):.2f} m/s" if fr["vel"] is not None else "—"
-            drift_txt = f"Drift: {fr['drift']:+.1f} cm"
-            draw.text((out_w - m - int(155 * sc), m + int(12 * sc)), vel_txt, fill=(34, 211, 238, 255), font=font_title)
-            draw.text((out_w - m - int(175 * sc), m + int(48 * sc)), drift_txt, fill=(203, 213, 225, 255), font=font_sub)
+            drift_txt = fr.get("hudDrift", "")
+            db = draw.textbbox((0, 0), drift_txt, font=font_sub)
+            draw.text((out_w - m - int(20 * sc) - (db[2] - db[0]), m + int(58 * sc)), drift_txt, fill=(203, 213, 225, 255), font=font_sub)
 
-            if fr["verdict"]:
+            if fr["verdict"] and fr.get("verdictBadge"):
                 vc = VERDICT_COLORS.get(fr["verdict"], (100, 116, 139))
-                bw_v, bh_v = int(185 * sc), int(38 * sc)
-                vx0, vy0 = out_w - m - bw_v, m + th + int(8 * sc)
-                draw.rounded_rectangle([(vx0, vy0), (vx0 + bw_v, vy0 + bh_v)], radius=int(10 * sc), fill=vc + (235,))
-                draw.text((vx0 + int(16 * sc), vy0 + int(8 * sc)), fr["verdict"], fill=(255, 255, 255, 255), font=font_pill)
+                bw_v, bh_v = int(178 * sc), int(42 * sc)
+                vx0, vy0 = out_w - m - bw_v, m + th + int(10 * sc)
+                draw.rounded_rectangle([(vx0, vy0), (vx0 + bw_v, vy0 + bh_v)], radius=int(14 * sc), fill=vc + (235,))
+                tb = draw.textbbox((0, 0), fr["verdictBadge"], font=font_callout)
+                tw_v, th_v = tb[2] - tb[0], tb[3] - tb[1]
+                draw.text((vx0 + (bw_v - tw_v) * 0.5 - tb[0], vy0 + (bh_v - th_v) * 0.5 - tb[1]), fr["verdictBadge"], fill=(255, 255, 255, 255), font=font_callout)
 
-            bh = int(62 * sc)
-            draw.rounded_rectangle([(m, out_h - m - bh), (out_w - m, out_h - m)], radius=int(14 * sc), fill=(13, 17, 23, 200), outline=(148, 163, 184, 130), width=2)
-            p_str = f"{fr['pAng']:+.1f}°" if fr["pAng"] is not None else "—"
-            s_str = f"{int(fr['sAng'])}°" if fr["sAng"] is not None else "—"
-            k_str = f"{int(fr['kAng'])}°" if fr["kAng"] is not None else "—"
-            bot_txt = f"Primary: {p_str}  |  Secondary: {s_str}  |  Knee: {k_str}"
-            draw.text((m + int(18 * sc), out_h - m - bh + int(18 * sc)), bot_txt, fill=(226, 232, 240, 255), font=font_sub)
+            bh = int(76 * sc)
+            draw.rounded_rectangle([(m, out_h - m - bh), (out_w - m, out_h - m)], radius=int(18 * sc), fill=(13, 17, 23, 198), outline=(148, 163, 184, 125), width=max(1, int(1.8 * sc)))
+            bot_txt = fr.get("hudBottom", "")
+            bb = draw.textbbox((0, 0), bot_txt, font=font_sub)
+            bw_t, bh_t = bb[2] - bb[0], bb[3] - bb[1]
+            tx = max(m + int(14 * sc), (out_w - bw_t) * 0.5)
+            draw.text((tx - bb[0], out_h - m - bh + (bh - bh_t) * 0.5 - bb[1]), bot_txt, fill=(203, 213, 225, 255), font=font_sub)
 
         comp = Image.alpha_composite(pil, overlay).convert("RGB")
         writer.write(cv2.cvtColor(np.array(comp), cv2.COLOR_RGB2BGR))
@@ -488,7 +610,7 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run LiftLens analysis locally and render preview MP4.")
+    parser = argparse.ArgumentParser(description="Run LiftLens analysis locally and render phone-parity preview MP4.")
     parser.add_argument("video", help="Path to input .mp4 video")
     parser.add_argument("--lift", default="AUTO", choices=["AUTO", "SQUAT", "BENCH", "DEADLIFT"])
     parser.add_argument("--lang", default="EN", choices=["EN", "DE", "RU"])
@@ -501,7 +623,7 @@ def main():
     out_mp4 = os.path.join(OUT_DIR, f"{stem}_analyzed.mp4")
     out_txt = os.path.join(OUT_DIR, f"{stem}_report.txt")
 
-    print(f"[1/3] Extracting BlazePose trace from {args.video}...")
+    print(f"[1/3] Extracting BlazePose trace (~22 fps) from {args.video}...")
     extract_trace(args.video, trace_path, args.lift)
     print(f"[2/3] Running production Kotlin PowerliftingAnalyzer ({args.lift}, {args.lang})...")
     run_kotlin_analyzer(trace_path, result_path, args.lift, args.lang)
@@ -509,7 +631,7 @@ def main():
         report = json.load(f)["reportText"]
     with open(out_txt, "w", encoding="utf-8") as f:
         f.write(report + "\n")
-    print(f"[3/3] Rendering preview video -> {out_mp4}...")
+    print(f"[3/3] Rendering phone-parity preview video -> {out_mp4}...")
     render_annotated_video(args.video, result_path, out_mp4)
     print(f"\nDone! Video: {out_mp4}\nReport: {out_txt}")
 

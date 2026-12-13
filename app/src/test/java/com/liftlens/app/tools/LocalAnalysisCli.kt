@@ -1,6 +1,8 @@
 package com.liftlens.app.tools
 
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
+import com.liftlens.app.domain.biomechanics.common.BiomechanicsCommon
+import com.liftlens.app.domain.localization.JvmXmlTextProvider
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AppLanguage
 import com.liftlens.app.domain.model.LiftType
@@ -9,10 +11,13 @@ import com.liftlens.app.domain.model.PoseLandmarks
 import com.liftlens.app.domain.model.RawFrameData
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * JVM CLI entrypoint used by `tools/preview_video.py` to run the exact production
  * Kotlin PowerliftingAnalyzer locally on Windows/macOS/Linux without an Android device.
+ * Exports full localized HUD strings from `res/values[-de|-ru]/strings.xml` so desktop
+ * previews match the Android OverlayRenderer 1-to-1.
  *
  * Args: <inputTraceJson> <outputResultJson> [AUTO|SQUAT|BENCH|DEADLIFT] [EN|DE|RU]
  */
@@ -25,6 +30,7 @@ object LocalAnalysisCli {
         val outputFile = File(args[1])
         val lift = args.getOrNull(2)?.let { runCatching { LiftType.valueOf(it.uppercase()) }.getOrNull() } ?: LiftType.AUTO
         val lang = AppLanguage.fromCode(args.getOrNull(3))
+        val texts = JvmXmlTextProvider.forLanguage(lang)
 
         val text = inputFile.readText(Charsets.UTF_8)
         val width = Regex(""""width"\s*:\s*(\d+)""").find(text)!!.groupValues[1].toInt()
@@ -35,12 +41,18 @@ object LocalAnalysisCli {
             rawFrames = rawFrames,
             videoWidth = width,
             videoHeight = height,
-            config = AnalysisConfig(selectedLift = lift, language = lang, strictIpfJudgeMode = true)
+            config = AnalysisConfig(selectedLift = lift, language = lang, strictIpfJudgeMode = true),
+            texts = texts
         )
 
-        val sb = StringBuilder(rawFrames.size * 260)
+        val liftShortUpper = texts.liftShort(result.detectedLift).uppercase(Locale.getDefault())
+        val unitMps = texts.unitMps()
+
+        val sb = StringBuilder(rawFrames.size * 380)
         sb.append("{\n")
         sb.append("  \"detectedLift\": \"${result.detectedLift.name}\",\n")
+        sb.append("  \"liftLabel\": ${jsonStr(liftShortUpper)},\n")
+        sb.append("  \"unitMps\": ${jsonStr(unitMps)},\n")
         sb.append("  \"activeSide\": \"${result.activeSide.name}\",\n")
         sb.append("  \"cameraView\": \"${result.cameraView.name}\",\n")
         sb.append("  \"overallVerdict\": \"${result.overallVerdict.name}\",\n")
@@ -57,6 +69,36 @@ object LocalAnalysisCli {
 
         sb.append("  \"frames\": [\n")
         result.frames.forEachIndexed { idx, f ->
+            val phaseText = texts.phaseLabel(f.phase)
+            val hudRepLine = if (f.repNumber != null) {
+                texts.get("hud_rep_active", f.repNumber, result.reps.size, phaseText)
+            } else {
+                texts.get("hud_rep_idle", result.reps.size, phaseText)
+            }
+            val driftFormatted = String.format(Locale.US, "%+.1f", f.barDriftCm)
+            val hudDriftLine = texts.get("hud_drift_line", driftFormatted)
+            val hudBottomLine = when (result.detectedLift) {
+                LiftType.SQUAT, LiftType.AUTO -> {
+                    val d = f.primaryAngleDeg?.let { BiomechanicsCommon.formatSignedDeg(it) } ?: "—"
+                    val t = f.secondaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
+                    val k = f.kneeAngleDeg?.let { "${it.toInt()}°" } ?: "—"
+                    texts.get("hud_bottom_squat", d, t, k)
+                }
+                LiftType.BENCH -> {
+                    val e = f.primaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
+                    val fa = f.secondaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
+                    val v = f.velocityMps?.let { String.format(Locale.US, "%.2f %s", abs(it), unitMps) } ?: "—"
+                    texts.get("hud_bottom_bench", e, fa, v)
+                }
+                LiftType.DEADLIFT -> {
+                    val b = f.primaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
+                    val h = f.secondaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
+                    val k = f.kneeAngleDeg?.let { "${it.toInt()}°" } ?: "—"
+                    texts.get("hud_bottom_deadlift", b, h, k)
+                }
+            }
+            val verdictBadge = f.instantVerdict?.let { texts.verdictHudBadge(it) }
+
             sb.append("    {")
             sb.append("\"t\":${f.timestampUs},")
             sb.append("\"phase\":\"${f.phase.name}\",")
@@ -67,6 +109,10 @@ object LocalAnalysisCli {
             sb.append("\"kAng\":${f.kneeAngleDeg?.let { fmt(it) } ?: "null"},")
             sb.append("\"drift\":${fmt(f.barDriftCm)},")
             sb.append("\"verdict\":${f.instantVerdict?.let { "\"${it.name}\"" } ?: "null"},")
+            sb.append("\"verdictBadge\":${verdictBadge?.let { jsonStr(it) } ?: "null"},")
+            sb.append("\"hudRep\":${jsonStr(hudRepLine)},")
+            sb.append("\"hudDrift\":${jsonStr(hudDriftLine)},")
+            sb.append("\"hudBottom\":${jsonStr(hudBottomLine)},")
             sb.append("\"bar\":${pointJson(f.barPoint)},")
             sb.append("\"pose\":${poseJson(f.pose)}")
             sb.append("}")
@@ -132,15 +178,25 @@ object LocalAnalysisCli {
 
     private fun poseJson(p: PoseLandmarks?): String {
         if (p == null) return "null"
-        val entries = listOf(
-            "leftShoulder" to p.leftShoulder, "rightShoulder" to p.rightShoulder,
-            "leftElbow" to p.leftElbow, "rightElbow" to p.rightElbow,
-            "leftWrist" to p.leftWrist, "rightWrist" to p.rightWrist,
-            "leftHip" to p.leftHip, "rightHip" to p.rightHip,
-            "leftKnee" to p.leftKnee, "rightKnee" to p.rightKnee,
-            "leftAnkle" to p.leftAnkle, "rightAnkle" to p.rightAnkle
-        ).filter { it.second != null }
-        return entries.joinToString(",", "{", "}") { (k, v) -> "\"$k\":${pointJson(v)}" }
+        val entries = listOfNotNull(
+            p.leftShoulder?.let { "\"leftShoulder\":${pointJson(it)}" },
+            p.rightShoulder?.let { "\"rightShoulder\":${pointJson(it)}" },
+            p.leftElbow?.let { "\"leftElbow\":${pointJson(it)}" },
+            p.rightElbow?.let { "\"rightElbow\":${pointJson(it)}" },
+            p.leftWrist?.let { "\"leftWrist\":${pointJson(it)}" },
+            p.rightWrist?.let { "\"rightWrist\":${pointJson(it)}" },
+            p.leftHip?.let { "\"leftHip\":${pointJson(it)}" },
+            p.rightHip?.let { "\"rightHip\":${pointJson(it)}" },
+            p.leftKnee?.let { "\"leftKnee\":${pointJson(it)}" },
+            p.rightKnee?.let { "\"rightKnee\":${pointJson(it)}" },
+            p.leftAnkle?.let { "\"leftAnkle\":${pointJson(it)}" },
+            p.rightAnkle?.let { "\"rightAnkle\":${pointJson(it)}" },
+            p.leftHeel?.let { "\"leftHeel\":${pointJson(it)}" },
+            p.rightHeel?.let { "\"rightHeel\":${pointJson(it)}" },
+            p.leftFootIndex?.let { "\"leftFootIndex\":${pointJson(it)}" },
+            p.rightFootIndex?.let { "\"rightFootIndex\":${pointJson(it)}" }
+        )
+        return "{${entries.joinToString(",")}}"
     }
 
     private fun fmt(v: Float): String = String.format(Locale.US, "%.4f", v)

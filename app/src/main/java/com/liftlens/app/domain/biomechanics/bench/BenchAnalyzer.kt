@@ -37,6 +37,8 @@ object BenchAnalyzer {
         val barYs = mutableListOf<Float>()
         val lhXs = mutableListOf<Float>(); val lhYs = mutableListOf<Float>()
         val rhXs = mutableListOf<Float>(); val rhYs = mutableListOf<Float>()
+        val lkXs = mutableListOf<Float>(); val lkYs = mutableListOf<Float>()
+        val rkXs = mutableListOf<Float>(); val rkYs = mutableListOf<Float>()
         val laXs = mutableListOf<Float>(); val laYs = mutableListOf<Float>()
         val raXs = mutableListOf<Float>(); val raYs = mutableListOf<Float>()
 
@@ -68,6 +70,8 @@ object BenchAnalyzer {
             }
             p.leftHip?.let { lhXs += it.x; lhYs += it.y }
             p.rightHip?.let { rhXs += it.x; rhYs += it.y }
+            p.leftKnee?.let { lkXs += it.x; lkYs += it.y }
+            p.rightKnee?.let { rkXs += it.x; rkYs += it.y }
             p.leftAnkle?.let { laXs += it.x; laYs += it.y }
             p.rightAnkle?.let { raXs += it.x; raYs += it.y }
         }
@@ -92,6 +96,8 @@ object BenchAnalyzer {
 
         val lhMedX = medianOf(lhXs); val lhMedY = medianOf(lhYs)
         val rhMedX = medianOf(rhXs); val rhMedY = medianOf(rhYs)
+        val lkMedX = medianOf(lkXs); val lkMedY = medianOf(lkYs)
+        val rkMedX = medianOf(rkXs); val rkMedY = medianOf(rkYs)
         val laMedX = medianOf(laXs); val laFloorY = p75Of(laYs)
         val raMedX = medianOf(raXs); val raFloorY = p75Of(raYs)
 
@@ -145,6 +151,8 @@ object BenchAnalyzer {
 
             val lh = keepNear(p.leftHip, lhMedX, lhMedY, 0.09f, 0.09f)
             val rh = keepNear(p.rightHip, rhMedX, rhMedY, 0.09f, 0.09f)
+            val lk = keepNear(p.leftKnee, lkMedX, lkMedY, 0.08f, 0.08f)
+            val rk = keepNear(p.rightKnee, rkMedX, rkMedY, 0.08f, 0.08f)
             val la = keepNear(p.leftAnkle, laMedX, laFloorY, 0.07f, 0.055f)
             val ra = keepNear(p.rightAnkle, raMedX, raFloorY, 0.07f, 0.055f)
 
@@ -155,6 +163,8 @@ object BenchAnalyzer {
                 rightWrist = rw,
                 leftHip = lh,
                 rightHip = rh,
+                leftKnee = lk,
+                rightKnee = rk,
                 leftAnkle = la,
                 rightAnkle = ra
             )
