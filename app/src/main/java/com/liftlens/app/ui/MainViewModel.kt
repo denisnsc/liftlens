@@ -5,68 +5,101 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.liftlens.app.R
-import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
 import com.liftlens.app.domain.model.AcceleratorPreference
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AppLanguage
+import com.liftlens.app.domain.model.AppThemeMode
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.PoseModelTier
-import com.liftlens.app.domain.model.RawFrameData
-import com.liftlens.app.domain.model.SetAnalysisResult
-import com.liftlens.app.localization.AndroidTextProvider
 import com.liftlens.app.localization.LocaleManager
-import com.liftlens.app.vision.AnalysisProgress
+import com.liftlens.app.tasks.AnalysisTaskCoordinator
+import com.liftlens.app.tasks.AnalysisTaskRecord
+import com.liftlens.app.tasks.AnalysisTaskStatus
+import com.liftlens.app.ui.theme.ThemePreferences
 import com.liftlens.app.vision.ModelManager
 import com.liftlens.app.vision.ModelPackState
-import com.liftlens.app.vision.VideoAnalysisPipeline
-import com.liftlens.app.vision.VideoMetadata
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 
+data class DraftVideoSelection(
+    val inputFile: File,
+    val sourceLabel: String,
+    val fromExternalShare: Boolean
+)
+
 data class MainUiState(
-    val inputVideoUri: Uri? = null,
-    val inputFromTelegram: Boolean = false,
+    val tasks: List<AnalysisTaskRecord> = emptyList(),
+    val selectedTaskId: String? = null,
+    val draftVideo: DraftVideoSelection? = null,
+    val isPreparingVideo: Boolean = false,
     val config: AnalysisConfig = AnalysisConfig(),
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val modelState: ModelPackState = ModelPackState.Checking,
     val cachedTiers: Set<PoseModelTier> = emptySet(),
-    val isAnalyzing: Boolean = false,
-    val progress: AnalysisProgress = AnalysisProgress("", 0f),
-    val result: SetAnalysisResult? = null,
-    val outputVideoFile: File? = null,
     val showOriginalVideo: Boolean = false,
     val seekRequestMs: Long? = null,
     val errorMessage: String? = null
-)
+) {
+    val selectedTask: AnalysisTaskRecord?
+        get() = selectedTaskId?.let { id -> tasks.firstOrNull { it.id == id } }
+
+    val activeRunningTask: AnalysisTaskRecord?
+        get() = tasks.firstOrNull { it.status == AnalysisTaskStatus.RUNNING }
+
+    val activeQueuedTasks: List<AnalysisTaskRecord>
+        get() = tasks.filter { it.status == AnalysisTaskStatus.QUEUED }
+
+    val activeTasksCount: Int
+        get() = tasks.count { it.status.isActive }
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _uiState = MutableStateFlow(
-        MainUiState(
-            config = AnalysisConfig(
-                language = LocaleManager.currentLanguage(AppLanguage.EN),
-                poseModel = ModelManager.getSelectedTier(application),
-                accelerator = ModelManager.getSelectedAccelerator(application)
-            ),
-            cachedTiers = computeCachedTiers(application)
-        )
-    )
+    private val _uiState = MutableStateFlow(createInitialState(application))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private var analysisJob: Job? = null
     private var modelDownloadJob: Job? = null
-    private var cachedRawFrames: List<RawFrameData>? = null
-    private var cachedMetadata: VideoMetadata? = null
+    private var stageVideoJob: Job? = null
 
     init {
+        AnalysisTaskCoordinator.ensureInitialized(application)
+        viewModelScope.launch {
+            AnalysisTaskCoordinator.tasks.collect { taskList ->
+                _uiState.update { cur ->
+                    val validSelectedId = cur.selectedTaskId?.takeIf { id -> taskList.any { it.id == id } }
+                    cur.copy(
+                        tasks = taskList,
+                        selectedTaskId = validSelectedId
+                    )
+                }
+            }
+        }
         ensureModelsReadyOnStart()
+    }
+
+    private fun createInitialState(app: Application): MainUiState {
+        AnalysisTaskCoordinator.ensureInitialized(app)
+        val initialTasks = AnalysisTaskCoordinator.tasks.value
+        val restoredTaskId = AnalysisTaskCoordinator.lastViewedTaskId
+            ?.takeIf { id -> initialTasks.any { it.id == id } }
+            ?: initialTasks.firstOrNull { it.status == AnalysisTaskStatus.RUNNING }?.id
+
+        return MainUiState(
+            tasks = initialTasks,
+            selectedTaskId = restoredTaskId,
+            config = AnalysisConfig(
+                language = LocaleManager.currentLanguage(AppLanguage.EN),
+                poseModel = ModelManager.getSelectedTier(app),
+                accelerator = ModelManager.getSelectedAccelerator(app)
+            ),
+            themeMode = ThemePreferences.getThemeMode(app),
+            cachedTiers = computeCachedTiers(app)
+        )
     }
 
     private fun computeCachedTiers(app: Application = getApplication()): Set<PoseModelTier> =
@@ -97,7 +130,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectPoseModel(tier: PoseModelTier) {
-        if (_uiState.value.isAnalyzing) return
         val app = getApplication<Application>()
         ModelManager.setSelectedTier(app, tier)
         _uiState.update {
@@ -111,10 +143,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectAccelerator(pref: AcceleratorPreference) {
-        if (_uiState.value.isAnalyzing) return
         val app = getApplication<Application>()
         ModelManager.setSelectedAccelerator(app, pref)
         _uiState.update { it.copy(config = it.config.copy(accelerator = pref)) }
+    }
+
+    fun selectThemeMode(mode: AppThemeMode) {
+        val app = getApplication<Application>()
+        ThemePreferences.setThemeMode(app, mode)
+        _uiState.update { it.copy(themeMode = mode) }
+    }
+
+    fun cycleThemeMode() {
+        selectThemeMode(_uiState.value.themeMode.next())
     }
 
     fun cancelModelDownload() {
@@ -127,46 +168,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectLanguage(language: AppLanguage) {
         val newConfig = _uiState.value.config.copy(language = language)
-        val rawFrames = cachedRawFrames
-        val meta = cachedMetadata
-        val updatedResult = if (_uiState.value.result != null && rawFrames != null && meta != null) {
-            PowerliftingAnalyzer.analyze(
-                rawFrames = rawFrames,
-                videoWidth = meta.uprightWidth,
-                videoHeight = meta.uprightHeight,
-                config = newConfig,
-                texts = AndroidTextProvider(getApplication(), language)
-            )
-        } else {
-            _uiState.value.result
+        val currentTaskId = _uiState.value.selectedTaskId
+        if (currentTaskId != null) {
+            AnalysisTaskCoordinator.updateLanguageForTask(getApplication(), currentTaskId, language)
         }
-        _uiState.update {
-            it.copy(
-                config = newConfig,
-                result = updatedResult
-            )
-        }
+        _uiState.update { it.copy(config = newConfig) }
         // Apply per-app locale natively via AppCompatDelegate (persisted by AndroidX / Android 13+)
         LocaleManager.applyLanguage(language)
     }
 
+    /**
+     * Stages a newly picked or shared video into persistent storage without interrupting
+     * any analysis already running in the background.
+     */
     fun onVideoSelected(uri: Uri, fromExternalShare: Boolean = false) {
-        analysisJob?.cancel()
-        cachedRawFrames = null
-        cachedMetadata = null
-        viewModelScope.launch {
-            val stableUri = copyToLocalCacheIfNeeded(uri) ?: uri
+        stageVideoJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isPreparingVideo = true,
+                errorMessage = null
+            )
+        }
+        stageVideoJob = viewModelScope.launch {
+            val staged = AnalysisTaskCoordinator.stageInputVideo(
+                context = getApplication(),
+                uri = uri,
+                fromExternalShare = fromExternalShare
+            )
+            if (staged == null) {
+                val localizedCtx = LocaleManager.localizedContext(getApplication(), _uiState.value.config.language)
+                _uiState.update {
+                    it.copy(
+                        isPreparingVideo = false,
+                        errorMessage = localizedCtx.getString(R.string.error_input_video_copy)
+                    )
+                }
+                return@launch
+            }
+            AnalysisTaskCoordinator.lastViewedTaskId = null
             _uiState.update {
                 it.copy(
-                    inputVideoUri = stableUri,
-                    inputFromTelegram = fromExternalShare,
-                    isAnalyzing = false,
-                    result = null,
-                    outputVideoFile = null,
+                    isPreparingVideo = false,
+                    selectedTaskId = null,
+                    draftVideo = DraftVideoSelection(
+                        inputFile = staged.file,
+                        sourceLabel = staged.sourceLabel,
+                        fromExternalShare = staged.fromExternalShare
+                    ),
                     showOriginalVideo = false,
+                    seekRequestMs = null,
                     errorMessage = null
                 )
             }
+        }
+    }
+
+    fun openTask(taskId: String) {
+        val currentDraftPath = _uiState.value.draftVideo?.inputFile?.absolutePath
+        if (currentDraftPath != null) {
+            AnalysisTaskCoordinator.discardUnqueuedDraft(currentDraftPath)
+        }
+        val exists = _uiState.value.tasks.any { it.id == taskId }
+            || AnalysisTaskCoordinator.tasks.value.any { it.id == taskId }
+        if (!exists) return
+
+        AnalysisTaskCoordinator.lastViewedTaskId = taskId
+        _uiState.update {
+            it.copy(
+                selectedTaskId = taskId,
+                draftVideo = null,
+                showOriginalVideo = false,
+                seekRequestMs = null,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun navigateToHome() {
+        val currentDraftPath = _uiState.value.draftVideo?.inputFile?.absolutePath
+        if (currentDraftPath != null) {
+            AnalysisTaskCoordinator.discardUnqueuedDraft(currentDraftPath)
+        }
+        AnalysisTaskCoordinator.lastViewedTaskId = null
+        _uiState.update {
+            it.copy(
+                selectedTaskId = null,
+                draftVideo = null,
+                showOriginalVideo = false,
+                seekRequestMs = null,
+                errorMessage = null
+            )
         }
     }
 
@@ -208,89 +299,116 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startAnalysis() {
         val state = _uiState.value
-        val uri = state.inputVideoUri ?: return
-        val localizedCtx = LocaleManager.localizedContext(getApplication(), state.config.language)
-        if (!ModelManager.isReady(getApplication(), state.config.poseModel)) {
+        val draft = state.draftVideo ?: return
+        val app = getApplication<Application>()
+        val localizedCtx = LocaleManager.localizedContext(app, state.config.language)
+
+        if (!ModelManager.isReady(app, state.config.poseModel)) {
             ensureModelsReadyOnStart(state.config.poseModel)
             _uiState.update {
                 it.copy(errorMessage = localizedCtx.getString(R.string.error_models_not_ready))
             }
             return
         }
-        analysisJob?.cancel()
 
+        val task = AnalysisTaskCoordinator.enqueueAnalysis(
+            context = app,
+            inputFile = draft.inputFile,
+            sourceLabel = draft.sourceLabel,
+            fromExternalShare = draft.fromExternalShare,
+            config = state.config
+        )
         _uiState.update {
             it.copy(
-                isAnalyzing = true,
-                progress = AnalysisProgress(localizedCtx.getString(R.string.stage_preparing), 0.01f),
+                draftVideo = null,
+                selectedTaskId = task.id,
+                showOriginalVideo = false,
+                seekRequestMs = null,
                 errorMessage = null
             )
         }
+    }
 
-        analysisJob = viewModelScope.launch {
-            try {
-                val output = VideoAnalysisPipeline.run(
-                    context = getApplication(),
-                    inputUri = uri,
-                    config = state.config,
-                    onProgress = { progress ->
-                        _uiState.update { it.copy(progress = progress) }
-                    }
-                )
-                cachedRawFrames = output.rawFrames
-                cachedMetadata = output.metadata
-                _uiState.update {
-                    it.copy(
-                        isAnalyzing = false,
-                        result = output.analysis,
-                        outputVideoFile = output.outputVideoFile,
-                        showOriginalVideo = false,
-                        errorMessage = null
-                    )
-                }
-            } catch (_: CancellationException) {
-                _uiState.update { it.copy(isAnalyzing = false) }
-            } catch (e: Exception) {
-                val errCtx = LocaleManager.localizedContext(getApplication(), _uiState.value.config.language)
-                _uiState.update {
-                    it.copy(
-                        isAnalyzing = false,
-                        errorMessage = errCtx.getString(
-                            R.string.error_analysis_prefix,
-                            e.localizedMessage ?: e.javaClass.simpleName
-                        )
-                    )
-                }
+    fun retryTask(taskId: String) {
+        val app = getApplication<Application>()
+        val existing = _uiState.value.tasks.firstOrNull { it.id == taskId } ?: return
+        val localizedCtx = LocaleManager.localizedContext(app, _uiState.value.config.language)
+
+        if (!ModelManager.isReady(app, existing.config.poseModel)) {
+            selectPoseModel(existing.config.poseModel)
+            _uiState.update {
+                it.copy(errorMessage = localizedCtx.getString(R.string.error_models_not_ready))
             }
+            return
         }
-    }
 
-    fun cancelAnalysis() {
-        analysisJob?.cancel()
-        _uiState.update { it.copy(isAnalyzing = false) }
-    }
-
-    fun resetToPicker() {
-        analysisJob?.cancel()
-        cachedRawFrames = null
-        cachedMetadata = null
+        val retried = AnalysisTaskCoordinator.retryTask(app, taskId)
+        if (retried == null) {
+            _uiState.update {
+                it.copy(errorMessage = localizedCtx.getString(R.string.error_input_video_missing))
+            }
+            return
+        }
         _uiState.update {
-            MainUiState(config = it.config, modelState = it.modelState, cachedTiers = it.cachedTiers)
+            it.copy(
+                selectedTaskId = retried.id,
+                draftVideo = null,
+                showOriginalVideo = false,
+                seekRequestMs = null,
+                errorMessage = null
+            )
         }
     }
 
-    private suspend fun copyToLocalCacheIfNeeded(uri: Uri): Uri? = withContext(Dispatchers.IO) {
-        if (uri.scheme == "file") return@withContext uri
-        try {
-            val dir = File(getApplication<Application>().cacheDir, "inputs").apply { mkdirs() }
-            dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(2)?.forEach { it.delete() }
-            val dst = File(dir, "input_${System.currentTimeMillis()}.mp4")
-            getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
-                dst.outputStream().use { output -> input.copyTo(output) }
-            } ?: return@withContext null
-            Uri.fromFile(dst)
-        } catch (_: Exception) {
-            null
+    fun openTaskForReanalysis(taskId: String) {
+        val app = getApplication<Application>()
+        val existing = _uiState.value.tasks.firstOrNull { it.id == taskId } ?: return
+        val inputFile = existing.inputFileOrNull()
+        if (inputFile == null) {
+            val localizedCtx = LocaleManager.localizedContext(app, _uiState.value.config.language)
+            _uiState.update {
+                it.copy(errorMessage = localizedCtx.getString(R.string.error_input_video_missing))
+            }
+            return
         }
+
+        val curConfig = _uiState.value.config
+        val mergedConfig = existing.config.copy(
+            language = curConfig.language,
+            poseModel = curConfig.poseModel,
+            accelerator = curConfig.accelerator
+        )
+        AnalysisTaskCoordinator.lastViewedTaskId = null
+        _uiState.update {
+            it.copy(
+                selectedTaskId = null,
+                draftVideo = DraftVideoSelection(
+                    inputFile = inputFile,
+                    sourceLabel = existing.sourceLabel,
+                    fromExternalShare = existing.fromExternalShare
+                ),
+                config = mergedConfig,
+                showOriginalVideo = false,
+                seekRequestMs = null,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun cancelTask(taskId: String) {
+        AnalysisTaskCoordinator.cancelTask(taskId)
+    }
+
+    fun deleteTask(taskId: String) {
+        AnalysisTaskCoordinator.deleteTask(taskId)
+        _uiState.update { cur ->
+            if (cur.selectedTaskId == taskId) {
+                cur.copy(selectedTaskId = null, showOriginalVideo = false, seekRequestMs = null)
+            } else cur
+        }
+    }
+
+    fun clearHistory() {
+        AnalysisTaskCoordinator.clearHistory()
     }
 }

@@ -54,7 +54,7 @@
     <string name="ui_analyze_button">Analyze Set (Offline)</string>
     <string name="ui_choose_different_video">Choose another video</string>
     <string name="ui_processing_on_device">Processing video on device…</string>
-    <string name="ui_processing_hint">Everything runs locally on your phone\'s GPU/CPU</string>
+    <string name="ui_processing_hint">Runs locally in the background — safe to switch apps</string>
     <string name="ui_cancel_button">Cancel</string>
     <string name="ui_tab_analyzed">Analyzed</string>
     <string name="ui_tab_original">Original</string>
@@ -91,13 +91,57 @@
     <string name="stage_done">Done!</string>
     <string name="error_analysis_prefix">Video analysis error: %1$s</string>
     <string name="error_models_not_ready">3D AI models are not downloaded yet. Please wait for the one-time download to complete.</string>
+    <string name="error_input_video_missing">The source video file is no longer available on this device.</string>
+    <string name="error_input_video_copy">Could not read the selected video file. Please pick it again.</string>
+
+    <!-- Background Tasks & Persistent History -->
+    <string name="task_source_shared_video">Shared video</string>
+    <string name="task_source_local_video">Lift video</string>
+    <string name="task_status_queued">Queued</string>
+    <string name="task_status_completed">Done</string>
+    <string name="task_status_interrupted">Interrupted</string>
+    <string name="task_status_failed">Failed</string>
+    <string name="task_status_cancelled">Cancelled</string>
+    <string name="ui_back_to_tasks">Tasks</string>
+    <string name="ui_preparing_video">Preparing video…</string>
+    <string name="ui_bg_banner_running">Analyzing in background (%1$d%%)</string>
+    <string name="ui_bg_banner_running_queue">Analyzing in background (%1$d%%) • +%2$d queued</string>
+    <string name="ui_bg_banner_queued">Analysis queued in background</string>
+    <string name="ui_bg_banner_view">View</string>
+    <string name="ui_telegram_tip_compact">Tip: Share any video from Telegram → LiftLens to queue offline analysis</string>
+    <string name="ui_tasks_section_title">Analysis Tasks (%1$d)</string>
+    <string name="ui_clear_history_action">Clear history</string>
+    <string name="ui_clear_history_dialog_title">Clear finished tasks?</string>
+    <string name="ui_clear_history_dialog_body">Completed, failed, and cancelled tasks and their local video copies will be removed. Active background tasks will keep running.</string>
+    <string name="ui_clear_history_confirm">Clear</string>
+    <string name="ui_delete_task_cd">Delete task</string>
+    <string name="ui_task_waiting_in_queue">Waiting in background queue…</string>
+    <string name="ui_task_interrupted_detail">Interrupted at %1$d%% when the app stopped — tap Retry to run again</string>
+    <string name="ui_task_cancelled_detail">This analysis was cancelled before completion.</string>
+    <string name="ui_retry_button">Retry</string>
+    <string name="ui_edit_settings_button">Edit Settings</string>
+    <string name="ui_delete_task_button">Delete Task</string>
+    <string name="ui_video_file_unavailable">Annotated video file is no longer available. Tap Retry to re-generate it.</string>
+    <string name="ui_queue_analysis_button">Add to Analysis Queue</string>
+
+    <!-- Foreground Service Notifications -->
+    <string name="notif_channel_progress_name">Video Analysis Progress</string>
+    <string name="notif_channel_progress_desc">Shows live progress while LiftLens analyzes videos in the background</string>
+    <string name="notif_channel_results_name">Analysis Completed</string>
+    <string name="notif_channel_results_desc">Notifies when a background lift analysis finishes or fails</string>
+    <string name="notif_analyzing_generic">Analyzing lift video…</string>
+    <string name="notif_analyzing_pct">Analyzing video (%1$d%%)</string>
+    <string name="notif_analyzing_with_queue">Analyzing (%1$d%%) • +%2$d queued</string>
+    <string name="notif_done_title">%1$s analysis ready</string>
+    <string name="notif_done_body">%2$s %1$d reps analyzed — tap to view &amp; share</string>
+    <string name="notif_failed_title">Video analysis failed</string>
 
     <!-- On-Start FP16 Model Pack Download -->
     <string name="ui_waiting_for_models_button">Downloading 3D AI Models…</string>
     <string name="ui_model_pack_title">3D Biomechanics Model Pack (FP16)</string>
     <string name="ui_model_pack_checking">Checking local AI models…</string>
     <string name="ui_model_pack_downloading">Downloading %1$s (%2$d/%3$d) • %4$s / %5$s MB</string>
-    <string name="ui_model_pack_offline_note">One-time download (~307 MB). 100% offline once saved.</string>
+    <string name="ui_model_pack_offline_note">One-time download. 100% offline once saved.</string>
     <string name="ui_model_pack_error">Download failed: %1$s</string>
     <string name="ui_model_pack_retry">Retry Download</string>
     <string name="ui_model_download_cancelled">Download paused. Tap Retry to resume.</string>
@@ -109,6 +153,10 @@
     <string name="ui_accel_npu">Hexagon NPU</string>
     <string name="ui_accel_gpu">Adreno GPU</string>
     <string name="ui_accel_cpu">CPU</string>
+    <string name="ui_theme_section_title">Appearance</string>
+    <string name="ui_theme_system">System</string>
+    <string name="ui_theme_light">Light</string>
+    <string name="ui_theme_dark">Dark</string>
 
     <!-- Video HUD -->
     <string name="hud_rep_active">Rep %1$d/%2$d • %3$s</string>

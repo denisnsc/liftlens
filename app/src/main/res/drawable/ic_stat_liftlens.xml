@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Monochrome barbell silhouette for Android status bar / foreground service notifications -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2,9.5 h2 v5 h-2 z M5,7 h2.5 v10 h-2.5 z M8,11 h8 v2 h-8 z M16.5,7 h2.5 v10 h-2.5 z M20,9.5 h2 v5 h-2 z" />
+</vector>

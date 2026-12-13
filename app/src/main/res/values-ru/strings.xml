@@ -52,7 +52,7 @@
     <string name="ui_analyze_button">Анализировать подход (офлайн)</string>
     <string name="ui_choose_different_video">Выбрать другое видео</string>
     <string name="ui_processing_on_device">Обработка видео на устройстве…</string>
-    <string name="ui_processing_hint">Всё считается локально на GPU/CPU телефона</string>
+    <string name="ui_processing_hint">Считается локально в фоне — можно спокойно переключаться между приложениями</string>
     <string name="ui_cancel_button">Отмена</string>
     <string name="ui_tab_analyzed">Разбор</string>
     <string name="ui_tab_original">Оригинал</string>
@@ -89,13 +89,57 @@
     <string name="stage_done">Готово!</string>
     <string name="error_analysis_prefix">Ошибка анализа видео: %1$s</string>
     <string name="error_models_not_ready">3D ИИ-модели ещё не загружены. Дождись окончания однократной загрузки.</string>
+    <string name="error_input_video_missing">Исходный видеофайл больше недоступен на устройстве.</string>
+    <string name="error_input_video_copy">Не удалось прочитать выбранное видео. Попробуй выбрать его ещё раз.</string>
+
+    <!-- Background Tasks & Persistent History -->
+    <string name="task_source_shared_video">Видео из «Поделиться»</string>
+    <string name="task_source_local_video">Видео подхода</string>
+    <string name="task_status_queued">В очереди</string>
+    <string name="task_status_completed">Готово</string>
+    <string name="task_status_interrupted">Прервано</string>
+    <string name="task_status_failed">Ошибка</string>
+    <string name="task_status_cancelled">Отменено</string>
+    <string name="ui_back_to_tasks">Задачи</string>
+    <string name="ui_preparing_video">Подготовка видео…</string>
+    <string name="ui_bg_banner_running">Идёт разбор в фоне (%1$d%%)</string>
+    <string name="ui_bg_banner_running_queue">Идёт разбор в фоне (%1$d%%) • +%2$d в очереди</string>
+    <string name="ui_bg_banner_queued">Разбор поставлен в очередь</string>
+    <string name="ui_bg_banner_view">Открыть</string>
+    <string name="ui_telegram_tip_compact">Совет: отправь любое видео из Telegram → LiftLens, чтобы добавить его в очередь</string>
+    <string name="ui_tasks_section_title">Задачи анализа (%1$d)</string>
+    <string name="ui_clear_history_action">Очистить историю</string>
+    <string name="ui_clear_history_dialog_title">Очистить завершённые задачи?</string>
+    <string name="ui_clear_history_dialog_body">Завершённые, отменённые и ошибочные задачи вместе с их локальными копиями видео будут удалены. Активные фоновые задачи продолжат работу.</string>
+    <string name="ui_clear_history_confirm">Очистить</string>
+    <string name="ui_delete_task_cd">Удалить задачу</string>
+    <string name="ui_task_waiting_in_queue">Ожидание в фоновой очереди…</string>
+    <string name="ui_task_interrupted_detail">Прервано на %1$d%% при закрытии приложения — нажми «Повторить»</string>
+    <string name="ui_task_cancelled_detail">Этот анализ был отменён до завершения.</string>
+    <string name="ui_retry_button">Повторить</string>
+    <string name="ui_edit_settings_button">Изменить настройки</string>
+    <string name="ui_delete_task_button">Удалить задачу</string>
+    <string name="ui_video_file_unavailable">Файл с разметкой больше не найден. Нажми «Повторить», чтобы пересоздать его.</string>
+    <string name="ui_queue_analysis_button">Добавить в очередь анализа</string>
+
+    <!-- Foreground Service Notifications -->
+    <string name="notif_channel_progress_name">Прогресс анализа видео</string>
+    <string name="notif_channel_progress_desc">Показывает прогресс фонового разбора видео в LiftLens</string>
+    <string name="notif_channel_results_name">Анализ завершён</string>
+    <string name="notif_channel_results_desc">Уведомляет о завершении или ошибке фонового разбора</string>
+    <string name="notif_analyzing_generic">Идёт анализ видео…</string>
+    <string name="notif_analyzing_pct">Анализ видео (%1$d%%)</string>
+    <string name="notif_analyzing_with_queue">Анализ (%1$d%%) • +%2$d в очереди</string>
+    <string name="notif_done_title">%1$s — разбор готов</string>
+    <string name="notif_done_body">%2$s Разобрано повторов: %1$d — нажми, чтобы открыть и отправить</string>
+    <string name="notif_failed_title">Ошибка анализа видео</string>
 
     <!-- On-Start FP16 Model Pack Download -->
     <string name="ui_waiting_for_models_button">Загрузка 3D ИИ-моделей…</string>
     <string name="ui_model_pack_title">Пакет 3D-моделей биомеханики (FP16)</string>
     <string name="ui_model_pack_checking">Проверяем локальные ИИ-модели…</string>
     <string name="ui_model_pack_downloading">Загрузка %1$s (%2$d/%3$d) • %4$s / %5$s МБ</string>
-    <string name="ui_model_pack_offline_note">Однократная загрузка (~307 МБ). После сохранения работает 100% офлайн.</string>
+    <string name="ui_model_pack_offline_note">Однократная загрузка. После сохранения работает 100% офлайн.</string>
     <string name="ui_model_pack_error">Ошибка загрузки: %1$s</string>
     <string name="ui_model_pack_retry">Повторить загрузку</string>
     <string name="ui_model_download_cancelled">Загрузка приостановлена. Нажми «Повторить загрузку» для продолжения.</string>
@@ -107,6 +151,10 @@
     <string name="ui_accel_npu">Hexagon NPU</string>
     <string name="ui_accel_gpu">Adreno GPU</string>
     <string name="ui_accel_cpu">CPU</string>
+    <string name="ui_theme_section_title">Тема оформления</string>
+    <string name="ui_theme_system">Системная</string>
+    <string name="ui_theme_light">Светлая</string>
+    <string name="ui_theme_dark">Тёмная</string>
 
     <!-- Video HUD -->
     <string name="hud_rep_active">Повтор %1$d/%2$d • %3$s</string>

@@ -1,6 +1,9 @@
 package com.liftlens.app.ui
 
+import android.Manifest
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,17 +30,27 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FitnessCenter
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -55,11 +68,15 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +86,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liftlens.app.R
@@ -76,25 +94,23 @@ import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
 import com.liftlens.app.domain.model.AcceleratorPreference
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AppLanguage
+import com.liftlens.app.domain.model.AppThemeMode
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.PoseModelTier
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.SetAnalysisResult
 import com.liftlens.app.domain.model.Verdict
 import com.liftlens.app.share.TelegramShareHelper
+import com.liftlens.app.tasks.AnalysisForegroundService
+import com.liftlens.app.tasks.AnalysisTaskRecord
+import com.liftlens.app.tasks.AnalysisTaskStatus
+import com.liftlens.app.ui.theme.LiftLensColors
+import com.liftlens.app.ui.theme.LiftLensTheme
 import com.liftlens.app.vision.ModelPackState
-import com.liftlens.app.ui.theme.AccentCyan
-import com.liftlens.app.ui.theme.AccentOrange
-import com.liftlens.app.ui.theme.BgDark
-import com.liftlens.app.ui.theme.SurfaceDark
-import com.liftlens.app.ui.theme.SurfaceElevated
-import com.liftlens.app.ui.theme.TelegramBlue
-import com.liftlens.app.ui.theme.TextPrimary
-import com.liftlens.app.ui.theme.TextSecondary
-import com.liftlens.app.ui.theme.VerdictGreen
-import com.liftlens.app.ui.theme.VerdictRed
-import com.liftlens.app.ui.theme.VerdictYellow
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -102,6 +118,10 @@ import java.util.Locale
 fun LiftLensScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val colors = LiftLensTheme.colors
+
+    var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+    var showClearHistoryDialog by rememberSaveable { mutableStateOf(false) }
 
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -111,55 +131,118 @@ fun LiftLensScreen(viewModel: MainViewModel) {
         }
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Service runs regardless; permission simply enables visible progress shade notifications */ }
+
+    fun maybeAskNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !askedNotificationPermission &&
+            !AnalysisForegroundService.canPostNotifications(context)
+        ) {
+            askedNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     fun launchPicker() {
         videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
     }
 
+    val selectedTask = state.selectedTask
+    val isInDetailOrSetup = selectedTask != null || state.draftVideo != null
+
+    BackHandler(enabled = isInDetailOrSetup) {
+        viewModel.navigateToHome()
+    }
+
+    if (showClearHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryDialog = false },
+            containerColor = colors.surface,
+            title = { Text(stringResource(R.string.ui_clear_history_dialog_title), color = colors.textPrimary) },
+            text = { Text(stringResource(R.string.ui_clear_history_dialog_body), color = colors.textSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearHistoryDialog = false
+                        viewModel.clearHistory()
+                    }
+                ) {
+                    Text(stringResource(R.string.ui_clear_history_confirm), color = colors.verdictRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryDialog = false }) {
+                    Text(stringResource(R.string.ui_cancel_button), color = colors.textSecondary)
+                }
+            }
+        )
+    }
+
     Scaffold(
-        containerColor = BgDark,
+        containerColor = colors.bg,
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    if (isInDetailOrSetup) {
+                        IconButton(onClick = { viewModel.navigateToHome() }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.ui_back_to_tasks),
+                                tint = colors.textPrimary
+                            )
+                        }
+                    }
+                },
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.FitnessCenter,
-                            contentDescription = null,
-                            tint = AccentCyan,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
+                        if (!isInDetailOrSetup) {
+                            Icon(
+                                imageVector = Icons.Default.FitnessCenter,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
                         Column {
                             Text(
                                 text = stringResource(R.string.app_name),
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 18.sp,
-                                color = TextPrimary
+                                color = colors.textPrimary
                             )
                             Text(
                                 text = stringResource(R.string.ui_app_subtitle),
                                 fontSize = 10.sp,
-                                color = TextSecondary,
-                                maxLines = 1
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 },
                 actions = {
+                    ThemeQuickToggle(
+                        themeMode = state.themeMode,
+                        onCycle = { viewModel.cycleThemeMode() }
+                    )
                     LanguageSwitcher(
                         selected = state.config.language,
                         onSelect = { viewModel.selectLanguage(it) }
                     )
-                    if (state.inputVideoUri != null && !state.isAnalyzing) {
+                    if (isInDetailOrSetup) {
                         IconButton(onClick = { launchPicker() }) {
                             Icon(
                                 imageVector = Icons.Default.VideoLibrary,
                                 contentDescription = stringResource(R.string.ui_pick_another_video_cd),
-                                tint = TextPrimary
+                                tint = colors.textPrimary
                             )
                         }
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = BgDark)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.bg)
             )
         }
     ) { innerPadding ->
@@ -179,62 +262,50 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                 )
             }
 
+            if (state.isPreparingVideo) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = colors.surface),
+                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ui_preparing_video),
+                            color = colors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        LinearProgressIndicator(
+                            color = colors.accent,
+                            trackColor = colors.surfaceElevated,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                        )
+                    }
+                }
+            }
+
+            // Show floating background-progress banner whenever another task is running while on Setup or another task
+            val bgTask = state.activeRunningTask ?: state.activeQueuedTasks.firstOrNull()
+            if (bgTask != null && isInDetailOrSetup && selectedTask?.id != bgTask.id) {
+                ActiveBackgroundBanner(
+                    task = bgTask,
+                    extraQueuedCount = (state.activeTasksCount - 1).coerceAtLeast(0),
+                    onOpen = { viewModel.openTask(bgTask.id) }
+                )
+            }
+
             when {
-                state.inputVideoUri == null -> {
-                    EmptyPickerHero(onPickVideo = { launchPicker() })
-                    ModelAndHardwareCard(
-                        selectedTier = state.config.poseModel,
-                        cachedTiers = state.cachedTiers,
-                        selectedAccel = state.config.accelerator,
-                        onSelectTier = { viewModel.selectPoseModel(it) },
-                        onSelectAccel = { viewModel.selectAccelerator(it) }
-                    )
-                }
-
-                state.isAnalyzing -> {
-                    AnalysisProgressCard(
-                        stage = state.progress.stageTitle,
-                        fraction = state.progress.fraction,
-                        onCancel = { viewModel.cancelAnalysis() }
-                    )
-                }
-
-                state.result != null && state.outputVideoFile != null -> {
-                    ResultDashboard(
-                        state = state,
-                        result = state.result!!,
-                        outputFile = state.outputVideoFile!!,
-                        onToggleOriginal = { viewModel.toggleShowOriginal(it) },
-                        onSeekRep = { sec -> viewModel.seekToSecond(sec) },
-                        onSeekHandled = { viewModel.clearSeekRequest() },
-                        onShareTelegram = {
-                            TelegramShareHelper.shareToTelegram(
-                                context,
-                                state.outputVideoFile!!,
-                                state.result!!.reportText
-                            )
-                        },
-                        onShareOther = {
-                            TelegramShareHelper.shareGeneric(
-                                context,
-                                state.outputVideoFile!!,
-                                state.result!!.reportText
-                            )
-                        },
-                        onCopyText = {
-                            TelegramShareHelper.copyReportToClipboard(context, state.result!!.reportText)
-                        },
-                        onSaveGallery = {
-                            TelegramShareHelper.saveVideoToGallery(context, state.outputVideoFile!!)
-                        },
-                        onReanalyze = { viewModel.startAnalysis() },
-                        onPickAnother = { launchPicker() }
-                    )
-                }
-
-                else -> {
+                state.draftVideo != null -> {
                     SetupAndLaunchSection(
                         state = state,
+                        draft = state.draftVideo!!,
                         onSelectLift = { viewModel.selectLiftType(it) },
                         onSelectPoseModel = { viewModel.selectPoseModel(it) },
                         onSelectAccelerator = { viewModel.selectAccelerator(it) },
@@ -243,16 +314,66 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                         onToggleSkeleton = { viewModel.toggleSkeleton(it) },
                         onToggleBarPath = { viewModel.toggleBarPath(it) },
                         onToggleAngles = { viewModel.toggleAngles(it) },
-                        onStartAnalysis = { viewModel.startAnalysis() },
+                        onStartAnalysis = {
+                            maybeAskNotificationPermission()
+                            viewModel.startAnalysis()
+                        },
                         onChangeVideo = { launchPicker() }
+                    )
+                }
+
+                selectedTask != null -> {
+                    TaskDetailSection(
+                        state = state,
+                        task = selectedTask,
+                        onBackToTasks = { viewModel.navigateToHome() },
+                        onCancelTask = { viewModel.cancelTask(selectedTask.id) },
+                        onRetryTask = {
+                            maybeAskNotificationPermission()
+                            viewModel.retryTask(selectedTask.id)
+                        },
+                        onReanalyzeInSetup = { viewModel.openTaskForReanalysis(selectedTask.id) },
+                        onDeleteTask = { viewModel.deleteTask(selectedTask.id) },
+                        onToggleOriginal = { viewModel.toggleShowOriginal(it) },
+                        onSeekRep = { sec -> viewModel.seekToSecond(sec) },
+                        onSeekHandled = { viewModel.clearSeekRequest() },
+                        onPickAnother = { launchPicker() }
+                    )
+                }
+
+                else -> {
+                    if (state.tasks.isEmpty()) {
+                        EmptyPickerHero(onPickVideo = { launchPicker() })
+                    } else {
+                        CompactPickerHeader(onPickVideo = { launchPicker() })
+                        TasksHistorySection(
+                            tasks = state.tasks,
+                            onOpenTask = { viewModel.openTask(it.id) },
+                            onCancelTask = { viewModel.cancelTask(it.id) },
+                            onRetryTask = {
+                                maybeAskNotificationPermission()
+                                viewModel.retryTask(it.id)
+                            },
+                            onDeleteTask = { viewModel.deleteTask(it.id) },
+                            onRequestClearHistory = { showClearHistoryDialog = true }
+                        )
+                    }
+                    ModelAndHardwareCard(
+                        selectedTier = state.config.poseModel,
+                        cachedTiers = state.cachedTiers,
+                        selectedAccel = state.config.accelerator,
+                        selectedTheme = state.themeMode,
+                        onSelectTier = { viewModel.selectPoseModel(it) },
+                        onSelectAccel = { viewModel.selectAccelerator(it) },
+                        onSelectTheme = { viewModel.selectThemeMode(it) }
                     )
                 }
             }
 
             state.errorMessage?.let { err ->
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = VerdictRed.copy(alpha = 0.16f)),
-                    border = BorderStroke(1.dp, VerdictRed.copy(alpha = 0.5f)),
+                    colors = CardDefaults.cardColors(containerColor = colors.verdictRed.copy(alpha = 0.14f)),
+                    border = BorderStroke(1.dp, colors.verdictRed.copy(alpha = 0.5f)),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -260,9 +381,9 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                         modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Warning, contentDescription = null, tint = VerdictRed)
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = colors.verdictRed)
                         Spacer(Modifier.width(10.dp))
-                        Text(err, color = TextPrimary, fontSize = 13.sp)
+                        Text(err, color = colors.textPrimary, fontSize = 13.sp)
                     }
                 }
             }
@@ -273,12 +394,672 @@ fun LiftLensScreen(viewModel: MainViewModel) {
 }
 
 @Composable
+private fun ThemeQuickToggle(
+    themeMode: AppThemeMode,
+    onCycle: () -> Unit
+) {
+    val colors = LiftLensTheme.colors
+    val icon = when (themeMode) {
+        AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+        AppThemeMode.LIGHT -> Icons.Default.LightMode
+        AppThemeMode.DARK -> Icons.Default.DarkMode
+    }
+    val cdRes = when (themeMode) {
+        AppThemeMode.SYSTEM -> R.string.ui_theme_system
+        AppThemeMode.LIGHT -> R.string.ui_theme_light
+        AppThemeMode.DARK -> R.string.ui_theme_dark
+    }
+    IconButton(
+        onClick = onCycle,
+        modifier = Modifier.size(36.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = stringResource(cdRes),
+            tint = colors.textPrimary,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
+@Composable
+private fun ActiveBackgroundBanner(
+    task: AnalysisTaskRecord,
+    extraQueuedCount: Int,
+    onOpen: () -> Unit
+) {
+    val colors = LiftLensTheme.colors
+    val pct = (task.progressFraction * 100f).toInt().coerceIn(0, 100)
+    val label = if (task.status == AnalysisTaskStatus.RUNNING) {
+        if (extraQueuedCount > 0) {
+            stringResource(R.string.ui_bg_banner_running_queue, pct, extraQueuedCount)
+        } else {
+            stringResource(R.string.ui_bg_banner_running, pct)
+        }
+    } else {
+        stringResource(R.string.ui_bg_banner_queued)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.accent.copy(alpha = 0.14f)),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpen() }
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = label,
+                    color = colors.accent,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = stringResource(R.string.ui_bg_banner_view),
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
+            if (task.progressStage.isNotBlank()) {
+                Text(
+                    text = task.progressStage,
+                    color = colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            LinearProgressIndicator(
+                progress = { task.progressFraction.coerceIn(0f, 1f) },
+                color = colors.accent,
+                trackColor = colors.surfaceElevated,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(4.dp))
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactPickerHeader(onPickVideo: () -> Unit) {
+    val colors = LiftLensTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Button(
+                onClick = onPickVideo,
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.VideoLibrary, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.ui_pick_video_button), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            }
+            Text(
+                text = stringResource(R.string.ui_telegram_tip_compact),
+                color = colors.textSecondary,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun TasksHistorySection(
+    tasks: List<AnalysisTaskRecord>,
+    onOpenTask: (AnalysisTaskRecord) -> Unit,
+    onCancelTask: (AnalysisTaskRecord) -> Unit,
+    onRetryTask: (AnalysisTaskRecord) -> Unit,
+    onDeleteTask: (AnalysisTaskRecord) -> Unit,
+    onRequestClearHistory: () -> Unit
+) {
+    val colors = LiftLensTheme.colors
+    val hasTerminalTasks = tasks.any { it.status.isTerminal }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.History,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.ui_tasks_section_title, tasks.size),
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            }
+            if (hasTerminalTasks) {
+                Text(
+                    text = stringResource(R.string.ui_clear_history_action),
+                    color = colors.textSecondary,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onRequestClearHistory() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        tasks.forEach { task ->
+            TaskHistoryCard(
+                task = task,
+                onClick = { onOpenTask(task) },
+                onCancel = { onCancelTask(task) },
+                onRetry = { onRetryTask(task) },
+                onDelete = { onDeleteTask(task) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TaskHistoryCard(
+    task: AnalysisTaskRecord,
+    onClick: () -> Unit,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val colors = LiftLensTheme.colors
+    val accentColor = when (task.status) {
+        AnalysisTaskStatus.RUNNING -> colors.accent
+        AnalysisTaskStatus.QUEUED -> colors.accent.copy(alpha = 0.8f)
+        AnalysisTaskStatus.COMPLETED -> task.summary?.overallVerdict?.let { verdictColor(it, colors) } ?: colors.verdictGreen
+        AnalysisTaskStatus.INTERRUPTED -> colors.verdictYellow
+        AnalysisTaskStatus.FAILED -> colors.verdictRed
+        AnalysisTaskStatus.CANCELLED -> colors.textSecondary
+    }
+
+    val badgeText = when (task.status) {
+        AnalysisTaskStatus.RUNNING -> "${(task.progressFraction * 100f).toInt().coerceIn(0, 100)}%"
+        AnalysisTaskStatus.QUEUED -> stringResource(R.string.task_status_queued)
+        AnalysisTaskStatus.COMPLETED -> task.summary?.overallVerdict?.let { stringResource(verdictTitleRes(it)) }
+            ?: stringResource(R.string.task_status_completed)
+        AnalysisTaskStatus.INTERRUPTED -> stringResource(R.string.task_status_interrupted)
+        AnalysisTaskStatus.FAILED -> stringResource(R.string.task_status_failed)
+        AnalysisTaskStatus.CANCELLED -> stringResource(R.string.task_status_cancelled)
+    }
+
+    val titleText = if (task.status == AnalysisTaskStatus.COMPLETED && task.summary != null) {
+        val liftName = stringResource(liftTitleRes(task.summary.detectedLift))
+        val repsCount = task.summary.reps.size
+        val repsText = if (repsCount == 1) {
+            stringResource(R.string.ui_reps_short_one)
+        } else {
+            stringResource(R.string.ui_reps_short_many, repsCount)
+        }
+        "$liftName • $repsText"
+    } else if (task.config.selectedLift != LiftType.AUTO) {
+        "${stringResource(liftTitleRes(task.config.selectedLift))} • ${task.sourceLabel}"
+    } else {
+        task.sourceLabel.ifBlank { stringResource(R.string.task_source_local_video) }
+    }
+
+    val modelTag = if (task.config.poseModel == PoseModelTier.FAST_3D) "NLF-S" else "NLF-L"
+    val timestampText = formatTaskTime(task.createdAtMs)
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
+        border = BorderStroke(
+            width = if (task.status == AnalysisTaskStatus.RUNNING) 1.5.dp else 1.dp,
+            color = accentColor.copy(alpha = if (task.status == AnalysisTaskStatus.RUNNING) 0.65f else 0.35f)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        color = accentColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = accentColor,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    Text(
+                        text = titleText,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (task.status.isActive) {
+                    IconButton(
+                        onClick = onCancel,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = stringResource(R.string.ui_cancel_button),
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = stringResource(R.string.ui_delete_task_cd),
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            when (task.status) {
+                AnalysisTaskStatus.RUNNING -> {
+                    Text(
+                        text = task.progressStage.ifBlank { stringResource(R.string.ui_processing_on_device) },
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    LinearProgressIndicator(
+                        progress = { task.progressFraction.coerceIn(0f, 1f) },
+                        color = colors.accent,
+                        trackColor = colors.surfaceElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                }
+
+                AnalysisTaskStatus.QUEUED -> {
+                    Text(
+                        text = stringResource(R.string.ui_task_waiting_in_queue),
+                        color = colors.textSecondary,
+                        fontSize = 12.sp
+                    )
+                    LinearProgressIndicator(
+                        color = colors.accent.copy(alpha = 0.7f),
+                        trackColor = colors.surfaceElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
+
+                AnalysisTaskStatus.COMPLETED -> {
+                    Text(
+                        text = "${task.sourceLabel} • $modelTag • $timestampText",
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                AnalysisTaskStatus.INTERRUPTED,
+                AnalysisTaskStatus.FAILED,
+                AnalysisTaskStatus.CANCELLED -> {
+                    val detailLine = when (task.status) {
+                        AnalysisTaskStatus.INTERRUPTED -> {
+                            val pct = (task.progressFraction * 100f).toInt().coerceIn(0, 100)
+                            stringResource(R.string.ui_task_interrupted_detail, pct)
+                        }
+                        AnalysisTaskStatus.FAILED -> task.errorMessage?.take(120)
+                            ?: stringResource(R.string.task_status_failed)
+                        else -> "$modelTag • $timestampText"
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = detailLine,
+                            color = if (task.status == AnalysisTaskStatus.FAILED) colors.verdictRed else colors.textSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (task.inputFileOrNull() != null) {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onRetry,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp), tint = colors.accent)
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.ui_retry_button), fontSize = 12.sp, color = colors.accent)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskDetailSection(
+    state: MainUiState,
+    task: AnalysisTaskRecord,
+    onBackToTasks: () -> Unit,
+    onCancelTask: () -> Unit,
+    onRetryTask: () -> Unit,
+    onReanalyzeInSetup: () -> Unit,
+    onDeleteTask: () -> Unit,
+    onToggleOriginal: (Boolean) -> Unit,
+    onSeekRep: (Float) -> Unit,
+    onSeekHandled: () -> Unit,
+    onPickAnother: () -> Unit
+) {
+    val context = LocalContext.current
+
+    when (task.status) {
+        AnalysisTaskStatus.RUNNING -> {
+            AnalysisProgressCard(
+                sourceLabel = task.sourceLabel,
+                stage = task.progressStage,
+                fraction = task.progressFraction,
+                onBackToTasks = onBackToTasks,
+                onCancel = onCancelTask
+            )
+        }
+
+        AnalysisTaskStatus.QUEUED -> {
+            QueuedTaskCard(
+                sourceLabel = task.sourceLabel,
+                onBackToTasks = onBackToTasks,
+                onCancel = onCancelTask
+            )
+        }
+
+        AnalysisTaskStatus.COMPLETED -> {
+            val summary = task.summary
+            val outputFile = task.outputFileOrNull()
+            if (summary != null && outputFile != null) {
+                val result = summary.toSetAnalysisResult()
+                val inputUri = task.inputFileOrNull()?.let { Uri.fromFile(it) }
+                ResultDashboard(
+                    inputVideoUri = inputUri,
+                    showOriginalVideo = state.showOriginalVideo,
+                    seekRequestMs = state.seekRequestMs,
+                    result = result,
+                    outputFile = outputFile,
+                    onToggleOriginal = onToggleOriginal,
+                    onSeekRep = onSeekRep,
+                    onSeekHandled = onSeekHandled,
+                    onShareTelegram = {
+                        TelegramShareHelper.shareToTelegram(context, outputFile, result.reportText)
+                    },
+                    onShareOther = {
+                        TelegramShareHelper.shareGeneric(context, outputFile, result.reportText)
+                    },
+                    onCopyText = {
+                        TelegramShareHelper.copyReportToClipboard(context, result.reportText)
+                    },
+                    onSaveGallery = {
+                        TelegramShareHelper.saveVideoToGallery(context, outputFile)
+                    },
+                    onReanalyze = onReanalyzeInSetup,
+                    onPickAnother = onPickAnother
+                )
+            } else {
+                TaskTerminalStatusCard(
+                    task = task,
+                    onRetry = onRetryTask,
+                    onEditSettings = onReanalyzeInSetup,
+                    onDelete = onDeleteTask
+                )
+            }
+        }
+
+        AnalysisTaskStatus.INTERRUPTED,
+        AnalysisTaskStatus.FAILED,
+        AnalysisTaskStatus.CANCELLED -> {
+            TaskTerminalStatusCard(
+                task = task,
+                onRetry = onRetryTask,
+                onEditSettings = onReanalyzeInSetup,
+                onDelete = onDeleteTask
+            )
+        }
+    }
+}
+
+@Composable
+private fun QueuedTaskCard(
+    sourceLabel: String,
+    onBackToTasks: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val colors = LiftLensTheme.colors
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Default.Schedule,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(40.dp)
+            )
+            Text(
+                text = stringResource(R.string.task_status_queued),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.textPrimary
+            )
+            if (sourceLabel.isNotBlank()) {
+                Text(
+                    text = sourceLabel,
+                    color = colors.textSecondary,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+            LinearProgressIndicator(
+                color = colors.accent,
+                trackColor = colors.surfaceElevated,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+            )
+            Text(
+                text = stringResource(R.string.ui_task_waiting_in_queue),
+                color = colors.textSecondary,
+                fontSize = 12.5.sp,
+                textAlign = TextAlign.Center
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = onBackToTasks, shape = RoundedCornerShape(12.dp)) {
+                    Text(stringResource(R.string.ui_back_to_tasks), color = colors.accent)
+                }
+                OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(12.dp)) {
+                    Text(stringResource(R.string.ui_cancel_button), color = colors.textSecondary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskTerminalStatusCard(
+    task: AnalysisTaskRecord,
+    onRetry: () -> Unit,
+    onEditSettings: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val colors = LiftLensTheme.colors
+    val accent = when (task.status) {
+        AnalysisTaskStatus.INTERRUPTED -> colors.verdictYellow
+        AnalysisTaskStatus.FAILED -> colors.verdictRed
+        else -> colors.textSecondary
+    }
+    val heading = when (task.status) {
+        AnalysisTaskStatus.INTERRUPTED -> stringResource(R.string.task_status_interrupted)
+        AnalysisTaskStatus.FAILED -> stringResource(R.string.task_status_failed)
+        AnalysisTaskStatus.CANCELLED -> stringResource(R.string.task_status_cancelled)
+        else -> stringResource(R.string.ui_video_file_unavailable)
+    }
+    val body = when (task.status) {
+        AnalysisTaskStatus.INTERRUPTED -> stringResource(
+            R.string.ui_task_interrupted_detail,
+            (task.progressFraction * 100f).toInt().coerceIn(0, 100)
+        )
+        AnalysisTaskStatus.FAILED -> task.errorMessage ?: stringResource(R.string.task_status_failed)
+        AnalysisTaskStatus.CANCELLED -> stringResource(R.string.ui_task_cancelled_detail)
+        else -> stringResource(R.string.ui_video_file_unavailable)
+    }
+
+    val hasInput = task.inputFileOrNull() != null
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(36.dp)
+            )
+            Text(
+                text = heading,
+                color = colors.textPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+            if (task.sourceLabel.isNotBlank()) {
+                Text(
+                    text = task.sourceLabel,
+                    color = colors.textSecondary,
+                    fontSize = 13.sp
+                )
+            }
+            Text(
+                text = body,
+                color = colors.textSecondary,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
+            )
+
+            if (hasInput) {
+                Button(
+                    onClick = onRetry,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.ui_retry_button), fontWeight = FontWeight.Bold)
+                }
+
+                OutlinedButton(
+                    onClick = onEditSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.ui_edit_settings_button), color = colors.textPrimary)
+                }
+            }
+
+            OutlinedButton(
+                onClick = onDelete,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.verdictRed)
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.ui_delete_task_button), color = colors.verdictRed)
+            }
+        }
+    }
+}
+
+@Composable
 private fun LanguageSwitcher(
     selected: AppLanguage,
     onSelect: (AppLanguage) -> Unit
 ) {
+    val colors = LiftLensTheme.colors
     Surface(
-        color = SurfaceElevated,
+        color = colors.surfaceElevated,
         shape = RoundedCornerShape(10.dp),
         modifier = Modifier.padding(end = 6.dp)
     ) {
@@ -292,7 +1073,7 @@ private fun LanguageSwitcher(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (isSelected) AccentCyan else Color.Transparent)
+                        .background(if (isSelected) colors.accent else Color.Transparent)
                         .clickable { onSelect(lang) }
                         .padding(horizontal = 7.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
@@ -301,7 +1082,7 @@ private fun LanguageSwitcher(
                         text = lang.code,
                         fontSize = 11.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) Color(0xFF06202A) else TextSecondary
+                        color = if (isSelected) colors.onAccent else colors.textSecondary
                     )
                 }
             }
@@ -315,10 +1096,11 @@ private fun ModelPackDownloadCard(
     onRetry: () -> Unit,
     onCancel: () -> Unit
 ) {
+    val colors = LiftLensTheme.colors
     val isError = modelState is ModelPackState.Error
-    val borderColor = if (isError) VerdictRed.copy(alpha = 0.55f) else AccentCyan.copy(alpha = 0.45f)
+    val borderColor = if (isError) colors.verdictRed.copy(alpha = 0.55f) else colors.accent.copy(alpha = 0.45f)
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
         border = BorderStroke(1.dp, borderColor),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
@@ -334,12 +1116,12 @@ private fun ModelPackDownloadCard(
                 Icon(
                     imageVector = if (isError) Icons.Default.Warning else Icons.Default.Download,
                     contentDescription = null,
-                    tint = if (isError) VerdictRed else AccentCyan,
+                    tint = if (isError) colors.verdictRed else colors.accent,
                     modifier = Modifier.size(20.dp)
                 )
                 Text(
                     text = stringResource(R.string.ui_model_pack_title),
-                    color = TextPrimary,
+                    color = colors.textPrimary,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp
                 )
@@ -349,12 +1131,12 @@ private fun ModelPackDownloadCard(
                 is ModelPackState.Checking -> {
                     Text(
                         text = stringResource(R.string.ui_model_pack_checking),
-                        color = TextSecondary,
+                        color = colors.textSecondary,
                         fontSize = 12.5.sp
                     )
                     LinearProgressIndicator(
-                        color = AccentCyan,
-                        trackColor = SurfaceElevated,
+                        color = colors.accent,
+                        trackColor = colors.surfaceElevated,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp)
@@ -374,13 +1156,13 @@ private fun ModelPackDownloadCard(
                             String.format(Locale.US, "%.0f", dlMb),
                             String.format(Locale.US, "%.0f", totMb)
                         ),
-                        color = TextSecondary,
+                        color = colors.textSecondary,
                         fontSize = 12.5.sp
                     )
                     LinearProgressIndicator(
                         progress = { modelState.fraction },
-                        color = AccentCyan,
-                        trackColor = SurfaceElevated,
+                        color = colors.accent,
+                        trackColor = colors.surfaceElevated,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(8.dp)
@@ -393,7 +1175,7 @@ private fun ModelPackDownloadCard(
                     ) {
                         Text(
                             text = stringResource(R.string.ui_model_pack_offline_note),
-                            color = TextSecondary,
+                            color = colors.textSecondary,
                             fontSize = 11.5.sp,
                             modifier = Modifier.weight(1f)
                         )
@@ -402,7 +1184,7 @@ private fun ModelPackDownloadCard(
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Text(stringResource(R.string.ui_cancel_button), fontSize = 12.sp, color = TextSecondary)
+                            Text(stringResource(R.string.ui_cancel_button), fontSize = 12.sp, color = colors.textSecondary)
                         }
                     }
                 }
@@ -410,12 +1192,12 @@ private fun ModelPackDownloadCard(
                 is ModelPackState.Error -> {
                     Text(
                         text = stringResource(R.string.ui_model_pack_error, modelState.message),
-                        color = VerdictRed,
+                        color = colors.verdictRed,
                         fontSize = 12.5.sp
                     )
                     Button(
                         onClick = onRetry,
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF06202A)),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -432,10 +1214,11 @@ private fun ModelPackDownloadCard(
 
 @Composable
 private fun EmptyPickerHero(onPickVideo: () -> Unit) {
+    val colors = LiftLensTheme.colors
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
         shape = RoundedCornerShape(22.dp),
-        border = BorderStroke(1.dp, SurfaceElevated),
+        border = BorderStroke(1.dp, colors.border),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -450,14 +1233,16 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
                     .size(72.dp)
                     .clip(CircleShape)
                     .background(
-                        Brush.linearGradient(listOf(AccentCyan.copy(alpha = 0.25f), AccentOrange.copy(alpha = 0.25f)))
+                        Brush.linearGradient(
+                            listOf(colors.accent.copy(alpha = 0.22f), colors.accentOrange.copy(alpha = 0.22f))
+                        )
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.FitnessCenter,
                     contentDescription = null,
-                    tint = AccentCyan,
+                    tint = colors.accent,
                     modifier = Modifier.size(36.dp)
                 )
             }
@@ -466,21 +1251,21 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
                 text = stringResource(R.string.ui_hero_title),
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
-                color = TextPrimary,
+                color = colors.textPrimary,
                 textAlign = TextAlign.Center
             )
 
             Text(
                 text = stringResource(R.string.ui_hero_description),
                 fontSize = 14.sp,
-                color = TextSecondary,
+                color = colors.textSecondary,
                 textAlign = TextAlign.Center,
                 lineHeight = 20.sp
             )
 
             Button(
                 onClick = onPickVideo,
-                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF06202A)),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -493,8 +1278,8 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
     }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = TelegramBlue.copy(alpha = 0.12f)),
-        border = BorderStroke(1.dp, TelegramBlue.copy(alpha = 0.35f)),
+        colors = CardDefaults.cardColors(containerColor = colors.telegramBlue.copy(alpha = 0.11f)),
+        border = BorderStroke(1.dp, colors.telegramBlue.copy(alpha = 0.35f)),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -502,12 +1287,12 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
             Text(
                 text = stringResource(R.string.ui_telegram_tip_title),
                 fontWeight = FontWeight.SemiBold,
-                color = TelegramBlue,
+                color = colors.telegramBlue,
                 fontSize = 14.sp
             )
             Text(
                 text = stringResource(R.string.ui_telegram_tip_body),
-                color = TextPrimary,
+                color = colors.textPrimary,
                 fontSize = 13.sp,
                 lineHeight = 19.sp
             )
@@ -521,18 +1306,21 @@ private fun ModelAndHardwareCard(
     selectedTier: PoseModelTier,
     cachedTiers: Set<PoseModelTier>,
     selectedAccel: AcceleratorPreference,
+    selectedTheme: AppThemeMode? = null,
     onSelectTier: (PoseModelTier) -> Unit,
-    onSelectAccel: (AcceleratorPreference) -> Unit
+    onSelectAccel: (AcceleratorPreference) -> Unit,
+    onSelectTheme: ((AppThemeMode) -> Unit)? = null
 ) {
+    val colors = LiftLensTheme.colors
     val chipColors = FilterChipDefaults.filterChipColors(
-        selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
-        selectedLabelColor = AccentCyan,
-        selectedLeadingIconColor = AccentCyan
+        selectedContainerColor = colors.accent.copy(alpha = 0.18f),
+        selectedLabelColor = colors.accent,
+        selectedLeadingIconColor = colors.accent
     )
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
         shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, SurfaceElevated),
+        border = BorderStroke(1.dp, colors.border),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -542,7 +1330,7 @@ private fun ModelAndHardwareCard(
             Text(
                 text = stringResource(R.string.ui_pose_model_section_title),
                 fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
+                color = colors.textPrimary,
                 fontSize = 14.sp
             )
             FlowRow(
@@ -580,7 +1368,7 @@ private fun ModelAndHardwareCard(
             }
             Text(
                 text = stringResource(R.string.ui_accelerator_section_title),
-                color = TextSecondary,
+                color = colors.textSecondary,
                 fontSize = 12.sp
             )
             FlowRow(
@@ -609,6 +1397,51 @@ private fun ModelAndHardwareCard(
                     )
                 }
             }
+
+            if (selectedTheme != null && onSelectTheme != null) {
+                Text(
+                    text = stringResource(R.string.ui_theme_section_title),
+                    color = colors.textSecondary,
+                    fontSize = 12.sp
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AppThemeMode.entries.forEach { mode ->
+                        val selected = mode == selectedTheme
+                        val labelRes = when (mode) {
+                            AppThemeMode.SYSTEM -> R.string.ui_theme_system
+                            AppThemeMode.LIGHT -> R.string.ui_theme_light
+                            AppThemeMode.DARK -> R.string.ui_theme_dark
+                        }
+                        val icon = when (mode) {
+                            AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                            AppThemeMode.LIGHT -> Icons.Default.LightMode
+                            AppThemeMode.DARK -> Icons.Default.DarkMode
+                        }
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectTheme(mode) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            colors = chipColors,
+                            label = {
+                                Text(
+                                    text = stringResource(labelRes),
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -617,6 +1450,7 @@ private fun ModelAndHardwareCard(
 @Composable
 private fun SetupAndLaunchSection(
     state: MainUiState,
+    draft: DraftVideoSelection,
     onSelectLift: (LiftType) -> Unit,
     onSelectPoseModel: (PoseModelTier) -> Unit,
     onSelectAccelerator: (AcceleratorPreference) -> Unit,
@@ -628,34 +1462,33 @@ private fun SetupAndLaunchSection(
     onStartAnalysis: () -> Unit,
     onChangeVideo: () -> Unit
 ) {
-    if (state.inputFromTelegram) {
+    val colors = LiftLensTheme.colors
+    if (draft.fromExternalShare) {
         Surface(
-            color = TelegramBlue.copy(alpha = 0.16f),
+            color = colors.telegramBlue.copy(alpha = 0.14f),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
                 text = stringResource(R.string.ui_received_from_share_banner),
-                color = TelegramBlue,
+                color = colors.telegramBlue,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
             )
         }
     }
 
-    state.inputVideoUri?.let { uri ->
-        VideoPlayerCard(
-            videoUri = uri,
-            aspectRatio = 0.75f,
-            seekRequestMs = null,
-            onSeekHandled = {}
-        )
-    }
+    VideoPlayerCard(
+        videoUri = Uri.fromFile(draft.inputFile),
+        aspectRatio = 0.75f,
+        seekRequestMs = null,
+        onSeekHandled = {}
+    )
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
         shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, SurfaceElevated),
+        border = BorderStroke(1.dp, colors.border),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -665,7 +1498,7 @@ private fun SetupAndLaunchSection(
             Text(
                 stringResource(R.string.ui_exercise_section_title),
                 fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
+                color = colors.textPrimary,
                 fontSize = 15.sp
             )
 
@@ -685,8 +1518,8 @@ private fun SetupAndLaunchSection(
                             )
                         },
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
-                            selectedLabelColor = AccentCyan
+                            selectedContainerColor = colors.accent.copy(alpha = 0.18f),
+                            selectedLabelColor = colors.accent
                         )
                     )
                 }
@@ -712,10 +1545,15 @@ private fun SetupAndLaunchSection(
     )
 
     val modelsReady = state.modelState is ModelPackState.Ready
+    val analyzeLabelRes = when {
+        !modelsReady -> R.string.ui_waiting_for_models_button
+        state.activeTasksCount > 0 -> R.string.ui_queue_analysis_button
+        else -> R.string.ui_analyze_button
+    }
     Button(
         onClick = onStartAnalysis,
         enabled = modelsReady,
-        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF06202A)),
+        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
         shape = RoundedCornerShape(16.dp),
         contentPadding = PaddingValues(vertical = 16.dp),
         modifier = Modifier.fillMaxWidth()
@@ -723,7 +1561,7 @@ private fun SetupAndLaunchSection(
         Icon(Icons.Default.PlayArrow, contentDescription = null)
         Spacer(Modifier.width(8.dp))
         Text(
-            stringResource(if (modelsReady) R.string.ui_analyze_button else R.string.ui_waiting_for_models_button),
+            stringResource(analyzeLabelRes),
             fontWeight = FontWeight.Bold,
             fontSize = 16.sp
         )
@@ -734,7 +1572,7 @@ private fun SetupAndLaunchSection(
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Text(stringResource(R.string.ui_choose_different_video), color = TextSecondary)
+        Text(stringResource(R.string.ui_choose_different_video), color = colors.textSecondary)
     }
 }
 
@@ -748,6 +1586,7 @@ private fun ConfigToggles(
     onToggleBarPath: (Boolean) -> Unit,
     onToggleAngles: (Boolean) -> Unit
 ) {
+    val colors = LiftLensTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -755,8 +1594,8 @@ private fun ConfigToggles(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.ui_strict_ipf_title), color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                Text(stringResource(R.string.ui_strict_ipf_subtitle), color = TextSecondary, fontSize = 12.sp)
+                Text(stringResource(R.string.ui_strict_ipf_title), color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(stringResource(R.string.ui_strict_ipf_subtitle), color = colors.textSecondary, fontSize = 12.sp)
             }
             Switch(checked = config.strictIpfJudgeMode, onCheckedChange = onStrictChange)
         }
@@ -766,10 +1605,10 @@ private fun ConfigToggles(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(stringResource(R.string.ui_lifter_height_label), color = TextSecondary, fontSize = 12.sp)
+                Text(stringResource(R.string.ui_lifter_height_label), color = colors.textSecondary, fontSize = 12.sp)
                 Text(
                     "${config.lifterHeightCm.toInt()} ${stringResource(R.string.unit_cm)}",
-                    color = AccentCyan,
+                    color = colors.accent,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp
                 )
@@ -778,15 +1617,15 @@ private fun ConfigToggles(
                 value = config.lifterHeightCm,
                 onValueChange = onHeightChange,
                 valueRange = 150f..205f,
-                colors = SliderDefaults.colors(thumbColor = AccentCyan, activeTrackColor = AccentCyan)
+                colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent)
             )
         }
 
-        Text(stringResource(R.string.ui_overlay_options_label), color = TextSecondary, fontSize = 12.sp)
+        Text(stringResource(R.string.ui_overlay_options_label), color = colors.textSecondary, fontSize = 12.sp)
         val overlayChipColors = FilterChipDefaults.filterChipColors(
-            selectedContainerColor = AccentCyan.copy(alpha = 0.24f),
-            selectedLabelColor = AccentCyan,
-            selectedLeadingIconColor = AccentCyan
+            selectedContainerColor = colors.accent.copy(alpha = 0.2f),
+            selectedLabelColor = colors.accent,
+            selectedLeadingIconColor = colors.accent
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
@@ -822,14 +1661,17 @@ private fun ConfigToggles(
 
 @Composable
 private fun AnalysisProgressCard(
+    sourceLabel: String,
     stage: String,
     fraction: Float,
+    onBackToTasks: () -> Unit,
     onCancel: () -> Unit
 ) {
+    val colors = LiftLensTheme.colors
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
         shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.4f)),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -837,22 +1679,31 @@ private fun AnalysisProgressCard(
             verticalArrangement = Arrangement.spacedBy(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            if (sourceLabel.isNotBlank()) {
+                Text(
+                    text = sourceLabel,
+                    color = colors.textSecondary,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Text(
                 text = "${(fraction * 100).toInt().coerceIn(0, 100)}%",
                 fontSize = 36.sp,
                 fontWeight = FontWeight.ExtraBold,
-                color = AccentCyan
+                color = colors.accent
             )
             Text(
                 text = stage.ifBlank { stringResource(R.string.ui_processing_on_device) },
-                color = TextPrimary,
+                color = colors.textPrimary,
                 fontSize = 15.sp,
                 textAlign = TextAlign.Center
             )
             LinearProgressIndicator(
                 progress = { fraction.coerceIn(0f, 1f) },
-                color = AccentCyan,
-                trackColor = SurfaceElevated,
+                color = colors.accent,
+                trackColor = colors.surfaceElevated,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(10.dp)
@@ -860,11 +1711,17 @@ private fun AnalysisProgressCard(
             )
             Text(
                 text = stringResource(R.string.ui_processing_hint),
-                color = TextSecondary,
-                fontSize = 12.sp
+                color = colors.textSecondary,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center
             )
-            OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(12.dp)) {
-                Text(stringResource(R.string.ui_cancel_button), color = TextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = onBackToTasks, shape = RoundedCornerShape(12.dp)) {
+                    Text(stringResource(R.string.ui_back_to_tasks), color = colors.accent)
+                }
+                OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(12.dp)) {
+                    Text(stringResource(R.string.ui_cancel_button), color = colors.textSecondary)
+                }
             }
         }
     }
@@ -872,7 +1729,9 @@ private fun AnalysisProgressCard(
 
 @Composable
 private fun ResultDashboard(
-    state: MainUiState,
+    inputVideoUri: Uri?,
+    showOriginalVideo: Boolean,
+    seekRequestMs: Long?,
     result: SetAnalysisResult,
     outputFile: File,
     onToggleOriginal: (Boolean) -> Unit,
@@ -885,8 +1744,9 @@ private fun ResultDashboard(
     onReanalyze: () -> Unit,
     onPickAnother: () -> Unit
 ) {
-    val activeUri = if (state.showOriginalVideo && state.inputVideoUri != null) {
-        state.inputVideoUri
+    val colors = LiftLensTheme.colors
+    val activeUri = if (showOriginalVideo && inputVideoUri != null) {
+        inputVideoUri
     } else {
         Uri.fromFile(outputFile)
     }
@@ -906,34 +1766,36 @@ private fun ResultDashboard(
         Text(
             text = "${stringResource(liftTitleRes(result.detectedLift))} • $repsCountText",
             fontWeight = FontWeight.Bold,
-            color = TextPrimary,
+            color = colors.textPrimary,
             fontSize = 15.sp,
             modifier = Modifier.weight(1f)
         )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             FilterChip(
-                selected = !state.showOriginalVideo,
+                selected = !showOriginalVideo,
                 onClick = { onToggleOriginal(false) },
                 label = { Text(stringResource(R.string.ui_tab_analyzed), fontSize = 12.sp) }
             )
-            FilterChip(
-                selected = state.showOriginalVideo,
-                onClick = { onToggleOriginal(true) },
-                label = { Text(stringResource(R.string.ui_tab_original), fontSize = 12.sp) }
-            )
+            if (inputVideoUri != null) {
+                FilterChip(
+                    selected = showOriginalVideo,
+                    onClick = { onToggleOriginal(true) },
+                    label = { Text(stringResource(R.string.ui_tab_original), fontSize = 12.sp) }
+                )
+            }
         }
     }
 
     VideoPlayerCard(
         videoUri = activeUri,
         aspectRatio = videoAspect,
-        seekRequestMs = state.seekRequestMs,
+        seekRequestMs = seekRequestMs,
         onSeekHandled = onSeekHandled
     )
 
     Button(
         onClick = onShareTelegram,
-        colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue, contentColor = Color.White),
+        colors = ButtonDefaults.buttonColors(containerColor = colors.telegramBlue, contentColor = Color.White),
         shape = RoundedCornerShape(16.dp),
         contentPadding = PaddingValues(vertical = 15.dp),
         modifier = Modifier.fillMaxWidth()
@@ -979,10 +1841,10 @@ private fun ResultDashboard(
         }
     }
 
-    val verdictColor = verdictColor(result.overallVerdict)
+    val vColor = verdictColor(result.overallVerdict, colors)
     Card(
-        colors = CardDefaults.cardColors(containerColor = verdictColor.copy(alpha = 0.14f)),
-        border = BorderStroke(1.dp, verdictColor.copy(alpha = 0.55f)),
+        colors = CardDefaults.cardColors(containerColor = vColor.copy(alpha = 0.13f)),
+        border = BorderStroke(1.dp, vColor.copy(alpha = 0.5f)),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -993,21 +1855,21 @@ private fun ResultDashboard(
             Icon(
                 imageVector = if (result.overallVerdict == Verdict.GOOD_LIFT) Icons.Default.CheckCircle else Icons.Default.Warning,
                 contentDescription = null,
-                tint = verdictColor,
+                tint = vColor,
                 modifier = Modifier.size(30.dp)
             )
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(
                     text = stringResource(R.string.ui_overall_verdict_line, stringResource(verdictTitleRes(result.overallVerdict))),
-                    color = TextPrimary,
+                    color = colors.textPrimary,
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp
                 )
                 val goodReps = result.reps.count { it.verdict == Verdict.GOOD_LIFT }
                 Text(
                     text = stringResource(R.string.ui_reps_summary_hint, result.reps.size, goodReps),
-                    color = TextSecondary,
+                    color = colors.textSecondary,
                     fontSize = 12.sp
                 )
             }
@@ -1023,8 +1885,8 @@ private fun ResultDashboard(
     }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-        border = BorderStroke(1.dp, SurfaceElevated),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
+        border = BorderStroke(1.dp, colors.border),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1034,10 +1896,10 @@ private fun ResultDashboard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(stringResource(R.string.ui_report_preview_title), fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
+                Text(stringResource(R.string.ui_report_preview_title), fontWeight = FontWeight.Bold, color = colors.textPrimary, fontSize = 14.sp)
                 Text(
                     text = stringResource(R.string.ui_copy_label),
-                    color = AccentCyan,
+                    color = colors.accent,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.clickable { onCopyText() }
@@ -1045,7 +1907,7 @@ private fun ResultDashboard(
             }
             Text(
                 text = result.reportText,
-                color = TextSecondary,
+                color = colors.textSecondary,
                 fontSize = 13.sp,
                 lineHeight = 19.sp
             )
@@ -1056,14 +1918,16 @@ private fun ResultDashboard(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        OutlinedButton(
-            onClick = onReanalyze,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.weight(1f)
-        ) {
-            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.ui_reanalyze_button))
+        if (inputVideoUri != null) {
+            OutlinedButton(
+                onClick = onReanalyze,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.ui_reanalyze_button))
+            }
         }
         OutlinedButton(
             onClick = onPickAnother,
@@ -1083,13 +1947,14 @@ private fun RepBreakdownCard(
     rep: RepMetrics,
     onClick: () -> Unit
 ) {
-    val vColor = verdictColor(rep.verdict)
+    val colors = LiftLensTheme.colors
+    val vColor = verdictColor(rep.verdict, colors)
     val secU = stringResource(R.string.unit_sec)
     val cmU = stringResource(R.string.unit_cm)
     val mpsU = stringResource(R.string.unit_mps)
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
         border = BorderStroke(1.dp, vColor.copy(alpha = 0.45f)),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier
@@ -1111,11 +1976,11 @@ private fun RepBreakdownCard(
                         secU
                     ),
                     fontWeight = FontWeight.Bold,
-                    color = TextPrimary,
+                    color = colors.textPrimary,
                     fontSize = 15.sp
                 )
                 Surface(
-                    color = vColor.copy(alpha = 0.2f),
+                    color = vColor.copy(alpha = 0.16f),
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Text(
@@ -1149,7 +2014,7 @@ private fun RepBreakdownCard(
                         MetricTile(
                             label = stringResource(R.string.ui_tile_torso),
                             value = rep.maxTorsoLeanDeg?.let { "${it.toInt()}°" } ?: "—",
-                            accent = AccentCyan,
+                            accent = colors.accent,
                             modifier = Modifier.weight(0.95f)
                         )
                     }
@@ -1163,7 +2028,7 @@ private fun RepBreakdownCard(
                         MetricTile(
                             label = stringResource(R.string.ui_tile_lockout),
                             value = rep.lockoutElbowAngleDeg?.let { "${it.toInt()}°" } ?: "—",
-                            accent = AccentCyan,
+                            accent = colors.accent,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -1171,7 +2036,7 @@ private fun RepBreakdownCard(
                         MetricTile(
                             label = stringResource(R.string.ui_tile_back_start),
                             value = rep.startBackAngleDeg?.let { "${it.toInt()}°" } ?: "—",
-                            accent = AccentOrange,
+                            accent = colors.accentOrange,
                             modifier = Modifier.weight(1f)
                         )
                         MetricTile(
@@ -1185,23 +2050,23 @@ private fun RepBreakdownCard(
                 MetricTile(
                     label = stringResource(R.string.ui_tile_drift),
                     value = "${fmt1(rep.totalHorizontalDriftCm)} $cmU",
-                    accent = AccentCyan,
+                    accent = colors.accent,
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
                     label = stringResource(R.string.ui_tile_speed),
                     value = rep.meanConcentricVelocityMps?.let { "${fmt2(it)} $mpsU" } ?: "—",
-                    accent = AccentOrange,
+                    accent = colors.accentOrange,
                     modifier = Modifier.weight(1f)
                 )
             }
 
             if (rep.issues.isNotEmpty()) {
                 rep.issues.forEach { issue ->
-                    Text("• ⚠️ $issue", color = VerdictYellow, fontSize = 12.5.sp, lineHeight = 17.sp)
+                    Text("• ⚠️ $issue", color = colors.verdictYellow, fontSize = 12.5.sp, lineHeight = 17.sp)
                 }
             } else if (rep.highlights.isNotEmpty()) {
-                Text("• ✅ ${rep.highlights.first()}", color = VerdictGreen, fontSize = 12.5.sp)
+                Text("• ✅ ${rep.highlights.first()}", color = colors.verdictGreen, fontSize = 12.5.sp)
             }
         }
     }
@@ -1214,17 +2079,28 @@ private fun MetricTile(
     accent: Color,
     modifier: Modifier = Modifier
 ) {
+    val colors = LiftLensTheme.colors
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(SurfaceElevated)
+            .background(colors.surfaceElevated)
             .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(label, color = TextSecondary, fontSize = 10.sp, maxLines = 1)
+        Text(label, color = colors.textSecondary, fontSize = 10.sp, maxLines = 1)
         Spacer(Modifier.height(2.dp))
         Text(value, color = accent, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
     }
+}
+
+private fun formatTaskTime(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    val nowCal = Calendar.getInstance()
+    val taskCal = Calendar.getInstance().apply { timeInMillis = epochMs }
+    val sameDay = nowCal.get(Calendar.YEAR) == taskCal.get(Calendar.YEAR) &&
+        nowCal.get(Calendar.DAY_OF_YEAR) == taskCal.get(Calendar.DAY_OF_YEAR)
+    val pattern = if (sameDay) "HH:mm" else "MMM d, HH:mm"
+    return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(epochMs))
 }
 
 @StringRes
@@ -1251,11 +2127,11 @@ private fun verdictTitleRes(verdict: Verdict): Int = when (verdict) {
     Verdict.INSUFFICIENT_DATA -> R.string.verdict_insufficient_data
 }
 
-private fun verdictColor(verdict: Verdict): Color = when (verdict) {
-    Verdict.GOOD_LIFT -> VerdictGreen
-    Verdict.BORDERLINE -> VerdictYellow
-    Verdict.NO_LIFT -> VerdictRed
-    Verdict.INSUFFICIENT_DATA -> TextSecondary
+private fun verdictColor(verdict: Verdict, colors: LiftLensColors): Color = when (verdict) {
+    Verdict.GOOD_LIFT -> colors.verdictGreen
+    Verdict.BORDERLINE -> colors.verdictYellow
+    Verdict.NO_LIFT -> colors.verdictRed
+    Verdict.INSUFFICIENT_DATA -> colors.textSecondary
 }
 
 private fun fmt1(v: Float): String = String.format(Locale.US, "%.1f", v)

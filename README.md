@@ -12,7 +12,8 @@ Share a **Squat**, **Bench Press**, or **Deadlift** video (single or multi-rep) 
 
 ## Features
 
-- **Multi-Language Support (`EN` / `DE` / `RU`)** — English by default, with an instant in-app switcher translating the UI, video HUD overlay, and Telegram technique breakdown.
+- **Multi-Language Support (`EN` / `DE` / `RU`) & Adaptive Theme** — English by default with an instant in-app language switcher, plus automatic **System / Light / Dark** theme switching that follows your phone's theme or lets you override manually.
+- **Persistent Background Analysis Queue & History** — analyses run inside an Android Foreground Service with live notification progress so switching apps or locking your phone never drops progress, and all past sets (annotated video, metrics, report) are persisted locally on device.
 - **Native 3D On-Device AI with Switchable Models & Snapdragon NPU/GPU Acceleration** — slim APK downloads a one-time FP16 ONNX pack on first launch, with an in-app switcher between **Fast 3D (`NLF-S`, 42 MB, ~9× faster)** and **Precision 3D (`NLF-L`, 237 MB)** plus **YOLOX-tiny** locked-envelope lifter tracking and **RF-DETR** barbell near-plate detection. Accelerated on Qualcomm Snapdragon **Hexagon HTP NPU / Adreno GPU** (including Snapdragon 8 Elite / Galaxy S25 Ultra) via `onnxruntime-android-qnn` with automatic XNNPACK CPU fallback. Zero servers or API keys.
 - **Two-Way Telegram Workflow**
   - **Telegram → LiftLens**: tap **Share → LiftLens** on any video inside a Telegram chat.
@@ -56,7 +57,8 @@ flowchart LR
 
 - `app/src/main/java/com/liftlens/app/domain/` — Pure Kotlin 2D/3D models, signal smoothing, metric 3D geometry (`Geometry3DUtils`), 3D auto lift classifier, multi-rep segmenter, IPF rule engine, and report generator (100% JVM unit-testable).
 - `app/src/main/java/com/liftlens/app/vision/` — On-start FP16 model downloader (`ModelManager`), pure-Kotlin NLF pinhole reconstruction (`NlfPinholeMath`), ONNX Runtime 3D pose & barbell plate extractors (`Nlf3dPoseExtractor`, `BarbellPlateDetector`), hardware OpenGL ES + MediaCodec transcoder, and occlusion-aware overlay renderer.
-- `app/src/main/java/com/liftlens/app/ui/` — Dark-themed Jetpack Compose UI with on-start model download card, Media3 ExoPlayer, and interactive per-rep seeking.
+- `app/src/main/java/com/liftlens/app/tasks/` — Atomic disk-backed persistent task store (`AnalysisTaskStore`), sequential background worker (`AnalysisTaskCoordinator`), and Android Foreground Service (`AnalysisForegroundService`).
+- `app/src/main/java/com/liftlens/app/ui/` — Adaptive Dark/Light Jetpack Compose UI with persistent task history, on-start model download card, Media3 ExoPlayer, and interactive per-rep seeking.
 - `app/src/main/java/com/liftlens/app/share/` — Telegram-first sharing via `FileProvider` + `MediaStore` Gallery export.
 - `app/src/test/` — Synthetic 2D/3D multi-rep tests, pinhole math golden parity tests, localization parity tests, and real anonymized gym/meet validation traces.
 - `tools/` — FP16 ONNX model pack exporter (`export_nlf_onnx.py`) and local desktop preview tool (`preview_video.py`).
@@ -65,7 +67,7 @@ flowchart LR
 
 ## Installation
 
-Download the latest **`LiftLens-arm64-v8a.apk`** (~38 MB, for modern Android 8.0+ devices) from the [Releases](https://github.com/denisnsc/liftlens/releases) page (or **Actions → Artifacts**) and install it on your Android device. On first launch, LiftLens automatically downloads the ~307 MB FP16 ONNX model pack once for offline use.
+Download the latest **`LiftLens-arm64-v8a.apk`** (for modern 64-bit Android 8.0+ devices; includes Qualcomm QNN Hexagon NPU/GPU runtime libraries, no AI model weights bundled) from the [Releases](https://github.com/denisnsc/liftlens/releases) page (or **Actions → Artifacts**) and install it on your Android device. On first launch, LiftLens automatically downloads the default **Fast 3D** FP16 ONNX pack (~113 MB, with optional **Precision 3D** ~237 MB upgrade) once for offline use.
 
 ### Build from Source
 
@@ -75,7 +77,7 @@ Requirements: **JDK 17+** and **Android SDK 35**.
 # Run unit tests + real-video biomechanics validation
 ./gradlew testDebugUnitTest
 
-# Build split APKs (arm64-v8a, armeabi-v7a, universal)
+# Build split APKs (arm64-v8a + universal)
 ./gradlew assembleDebug
 ```
 

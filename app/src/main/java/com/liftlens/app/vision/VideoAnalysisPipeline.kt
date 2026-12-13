@@ -38,6 +38,7 @@ object VideoAnalysisPipeline {
         context: Context,
         inputUri: Uri,
         config: AnalysisConfig,
+        outputFile: File? = null,
         onProgress: (AnalysisProgress) -> Unit
     ): PipelineOutput = withContext(Dispatchers.Default) {
         val localizedCtx = LocaleManager.localizedContext(context, config.language)
@@ -89,9 +90,13 @@ object VideoAnalysisPipeline {
             texts = texts
         )
 
-        val outDir = File(context.filesDir, "exports").apply { mkdirs() }
-        outDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach { it.delete() }
-        val outFile = File(outDir, "liftlens_${analysis.detectedLift.name.lowercase()}_${System.currentTimeMillis()}.mp4")
+        val outFile = if (outputFile != null) {
+            outputFile.parentFile?.mkdirs()
+            outputFile
+        } else {
+            val outDir = File(context.filesDir, "exports").apply { mkdirs() }
+            File(outDir, "liftlens_${analysis.detectedLift.name.lowercase()}_${System.currentTimeMillis()}.mp4")
+        }
 
         onProgress(AnalysisProgress(localizedCtx.getString(R.string.stage_rendering_overlay), 0.62f))
         GlVideoTranscoder.renderAnnotatedVideo(
