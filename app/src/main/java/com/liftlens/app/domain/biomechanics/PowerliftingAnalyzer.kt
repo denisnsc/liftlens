@@ -157,12 +157,12 @@ object PowerliftingAnalyzer {
 
         // 6. Segment multi-rep set
         val minRomCm = when (detectedLift) {
-            LiftType.BENCH -> 15f
+            LiftType.BENCH -> if (cameraView != CameraView.PROFILE) 11f else 15f
             LiftType.SQUAT -> 26f
             LiftType.DEADLIFT -> 24f
             LiftType.AUTO -> 24f
         }
-        val minRomNormY = (minRomCm / cmPerNormY).coerceIn(0.055f, 0.28f)
+        val minRomNormY = (minRomCm / cmPerNormY).coerceIn(0.042f, 0.28f)
         val maxHorizSpanNormY = (38f / cmPerNormY).coerceIn(0.08f, 0.25f)
         val rawSegments = RepSegmenter.segmentReps(
             liftType = detectedLift,
@@ -191,6 +191,30 @@ object PowerliftingAnalyzer {
                     val startBack = GeometryUtils.angleFromHorizontalDeg(h, s, aspectRatio)
                     if (startBack > 68f) continue
                 }
+            }
+
+            // For Bench Press, reject sitting up / getting off the bench:
+            // Use robust 15th..85th percentile of shoulder Y (immune to 1-2 outlier frames)
+            if (detectedLift == LiftType.BENCH) {
+                val shYs = mutableListOf<Float>()
+                for (k in seg.startIdx..seg.endIdx) {
+                    val p = smoothedPoses[k] ?: continue
+                    val shY = when {
+                        p.leftShoulder != null && p.rightShoulder != null -> (p.leftShoulder.y + p.rightShoulder.y) * 0.5f
+                        else -> (p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder)?.y
+                    } ?: continue
+                    shYs += shY
+                }
+                val shRange = if (shYs.size >= 4) {
+                    shYs.sort()
+                    val lo = shYs[(shYs.size * 0.15f).toInt().coerceIn(0, shYs.lastIndex)]
+                    val hi = shYs[(shYs.size * 0.85f).toInt().coerceIn(0, shYs.lastIndex)]
+                    hi - lo
+                } else 0f
+                val barStartY = smoothedBarPoints[seg.startIdx]?.y ?: 0f
+                val barTurnY = smoothedBarPoints[seg.turnaroundIdx]?.y ?: 0f
+                val barRomY = abs(barTurnY - barStartY)
+                if (shRange > max(0.075f, barRomY * 0.70f)) continue
             }
 
             val assignedNumber = repMetricsList.size + 1
@@ -329,12 +353,10 @@ object PowerliftingAnalyzer {
         }
         if (validCentroids.size < 10) return poses
 
-        // Check if detections are bimodal along X (e.g. lifter in center + spotter on side edge)
+        // Check if any detections jump far in X (even a few spotter frames < 10% of clip!)
         val xs = validCentroids.map { it.x }.sorted()
-        val spreadX = xs[(xs.size * 0.90f).toInt().coerceIn(0, xs.lastIndex)] -
-            xs[(xs.size * 0.10f).toInt().coerceIn(0, xs.lastIndex)]
-        if (spreadX < 0.24f) {
-            // Single consistent person throughout the clip
+        val fullSpreadX = xs.last() - xs.first()
+        if (fullSpreadX < 0.24f) {
             return poses
         }
 
@@ -476,9 +498,11 @@ object PowerliftingAnalyzer {
     }
 
     /**
-     * In OBLIQUE_3Q and FRONT views, averages both thighs when both same-frame (hip, knee) pairs
-     * are available to cancel near-leg vs. far-leg camera perspective tilt.
-     * In PROFILE views, uses same-side (hip, knee) on the active camera-facing side.
+     * Computes squat depth from same-frame (hip, knee) pairs.
+     * - Averages left and right thighs ONLY when both have comparable horizontal projection
+     *   (true symmetric front view) and agree within 15°.
+     * - When one thigh is occluded/foreshortened (e.g. pointing straight at the camera behind
+     *   a rack upright, dx near 0) while the other is clearly sideways, picks the profile-oriented thigh.
      */
     private fun computeSymmetricOrSideSquatDepth(
         pose: PoseLandmarks,
@@ -494,8 +518,20 @@ object PowerliftingAnalyzer {
             GeometryUtils.squatHipToParallelSignedDeg(pose.rightHip, pose.rightKnee, aspectRatio, calibratedFemurNormY)
         } else null
 
-        if (cameraView != CameraView.PROFILE && leftDepth != null && rightDepth != null) {
-            return (leftDepth + rightDepth) * 0.5f
+        if (leftDepth != null && rightDepth != null) {
+            val dxL = abs((pose.leftHip!!.x - pose.leftKnee!!.x) * aspectRatio)
+            val dxR = abs((pose.rightHip!!.x - pose.rightKnee!!.x) * aspectRatio)
+            val maxDx = max(dxL, dxR)
+            val minDx = min(dxL, dxR)
+            if (cameraView == CameraView.FRONT && maxDx > 1e-4f && minDx >= maxDx * 0.45f && abs(leftDepth - rightDepth) <= 15f) {
+                return (leftDepth + rightDepth) * 0.5f
+            }
+            // If one thigh is much more profile-oriented (less foreshortened / unobstructed), trust it!
+            if (dxL > dxR * 1.6f) return leftDepth
+            if (dxR > dxL * 1.6f) return rightDepth
+            if (cameraView != CameraView.PROFILE && abs(leftDepth - rightDepth) <= 15f) {
+                return (leftDepth + rightDepth) * 0.5f
+            }
         }
         return if (activeSide == BodySide.LEFT) {
             leftDepth ?: rightDepth
@@ -512,6 +548,16 @@ object PowerliftingAnalyzer {
     ): Point2D? {
         if (pose == null) return null
 
+        // Helper for Bench Press: reject stray wrist detections that glitched below the shoulders/chest
+        fun validBenchWrist(w: Point2D?): Point2D? {
+            if (w == null) return null
+            val shY = listOfNotNull(pose.leftShoulder?.y, pose.rightShoulder?.y).minOrNull()
+            // In bench press (foot-of-bench / front view), the bar on the chest stays above shoulder-blade Y
+            val maxAllowedY = if (isFrontOrOblique && shY != null) shY - 0.01f else shY?.plus(0.05f)
+            if (maxAllowedY != null && w.y > maxAllowedY) return null
+            return w
+        }
+
         if (isFrontOrOblique) {
             return when (liftType) {
                 LiftType.SQUAT, LiftType.AUTO -> {
@@ -526,7 +572,28 @@ object PowerliftingAnalyzer {
                         else -> pose.shoulder(side) ?: ls ?: rs
                     }
                 }
-                LiftType.BENCH, LiftType.DEADLIFT -> {
+                LiftType.BENCH -> {
+                    val lw = validBenchWrist(pose.leftWrist)
+                    val rw = validBenchWrist(pose.rightWrist)
+                    val ls = pose.leftShoulder
+                    val rs = pose.rightShoulder
+                    val centerX = when {
+                        ls != null && rs != null -> (ls.x + rs.x) * 0.5f
+                        else -> (ls ?: rs)?.x
+                    }
+                    when {
+                        lw != null && rw != null -> {
+                            // A horizontal barbell keeps both wrists at similar Y; if one wrist glitched low, trust the higher wrist!
+                            val barY = if (abs(lw.y - rw.y) > 0.06f) min(lw.y, rw.y) else (lw.y + rw.y) * 0.5f
+                            val barX = if (abs(lw.y - rw.y) > 0.06f) (centerX ?: ((lw.x + rw.x) * 0.5f)) else (lw.x + rw.x) * 0.5f
+                            Point2D(barX, barY, min(lw.confidence, rw.confidence))
+                        }
+                        lw != null -> Point2D(centerX ?: lw.x, lw.y, lw.confidence * 0.85f)
+                        rw != null -> Point2D(centerX ?: rw.x, rw.y, rw.confidence * 0.85f)
+                        else -> null
+                    }
+                }
+                LiftType.DEADLIFT -> {
                     val lw = pose.leftWrist
                     val rw = pose.rightWrist
                     val ls = pose.leftShoulder
@@ -541,16 +608,8 @@ object PowerliftingAnalyzer {
                             y = (lw.y + rw.y) * 0.5f,
                             confidence = min(lw.confidence, rw.confidence)
                         )
-                        lw != null -> Point2D(
-                            x = centerX ?: lw.x,
-                            y = lw.y,
-                            confidence = lw.confidence * 0.85f
-                        )
-                        rw != null -> Point2D(
-                            x = centerX ?: rw.x,
-                            y = rw.y,
-                            confidence = rw.confidence * 0.85f
-                        )
+                        lw != null -> Point2D(centerX ?: lw.x, lw.y, lw.confidence * 0.85f)
+                        rw != null -> Point2D(centerX ?: rw.x, rw.y, rw.confidence * 0.85f)
                         else -> null
                     }
                 }
@@ -558,7 +617,7 @@ object PowerliftingAnalyzer {
         }
 
         val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
-        val wrist = pose.wrist(side)
+        val wrist = if (liftType == LiftType.BENCH) validBenchWrist(pose.wrist(side)) else pose.wrist(side)
 
         return when (liftType) {
             LiftType.SQUAT, LiftType.AUTO -> {
@@ -572,43 +631,66 @@ object PowerliftingAnalyzer {
                     else -> wrist
                 }
             }
-            LiftType.BENCH, LiftType.DEADLIFT -> {
+            LiftType.BENCH -> {
+                wrist ?: validBenchWrist(pose.leftWrist) ?: validBenchWrist(pose.rightWrist)
+            }
+            LiftType.DEADLIFT -> {
                 wrist ?: pose.leftWrist ?: pose.rightWrist
             }
         }
     }
 
+    /**
+     * Calibrate normalized-Y to centimeters using the 90th-percentile (un-foreshortened)
+     * observed torso and femur lengths across both sides so angled/squatting frames never
+     * artificially inflate cmPerNormY or exaggerate drift/angles.
+     */
     private fun estimateCmPerNormY(
         poses: List<PoseLandmarks?>,
         side: BodySide,
         aspectRatio: Float,
         lifterHeightCm: Float
     ): Float {
-        val estimates = mutableListOf<Float>()
+        val torsoLengths = mutableListOf<Float>()
+        val femurLengths = mutableListOf<Float>()
         val expectedTorsoCm = lifterHeightCm * 0.295f
         val expectedFemurCm = lifterHeightCm * 0.245f
 
         for (pose in poses) {
             if (pose == null) continue
-            val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
-            val hip = pose.hip(side) ?: pose.leftHip ?: pose.rightHip
-            val knee = pose.knee(side) ?: pose.leftKnee ?: pose.rightKnee
-            if (shoulder != null && hip != null) {
-                val torsoNorm = GeometryUtils.distanceNormY(shoulder, hip, aspectRatio)
-                if (torsoNorm in 0.08f..0.55f) {
-                    estimates += expectedTorsoCm / torsoNorm
-                }
-            }
-            if (hip != null && knee != null) {
-                val femurNorm = GeometryUtils.distanceNormY(hip, knee, aspectRatio)
-                if (femurNorm in 0.06f..0.45f) {
-                    estimates += expectedFemurCm / femurNorm
-                }
-            }
+            val lt = if (pose.leftShoulder != null && pose.leftHip != null) {
+                GeometryUtils.distanceNormY(pose.leftShoulder, pose.leftHip, aspectRatio)
+            } else 0f
+            val rt = if (pose.rightShoulder != null && pose.rightHip != null) {
+                GeometryUtils.distanceNormY(pose.rightShoulder, pose.rightHip, aspectRatio)
+            } else 0f
+            val bestTorso = max(lt, rt)
+            if (bestTorso in 0.08f..0.55f) torsoLengths += bestTorso
+
+            val lf = if (pose.leftHip != null && pose.leftKnee != null) {
+                GeometryUtils.distanceNormY(pose.leftHip, pose.leftKnee, aspectRatio)
+            } else 0f
+            val rf = if (pose.rightHip != null && pose.rightKnee != null) {
+                GeometryUtils.distanceNormY(pose.rightHip, pose.rightKnee, aspectRatio)
+            } else 0f
+            val bestFemur = max(lf, rf)
+            if (bestFemur in 0.06f..0.45f) femurLengths += bestFemur
         }
-        if (estimates.isEmpty()) return lifterHeightCm / 0.70f
-        estimates.sort()
-        return estimates[estimates.size / 2].coerceIn(110f, 650f)
+
+        val scaleCandidates = mutableListOf<Float>()
+        if (torsoLengths.isNotEmpty()) {
+            torsoLengths.sort()
+            val p90Torso = torsoLengths[(torsoLengths.size * 0.90f).toInt().coerceIn(0, torsoLengths.lastIndex)]
+            scaleCandidates += expectedTorsoCm / p90Torso
+        }
+        if (femurLengths.isNotEmpty()) {
+            femurLengths.sort()
+            val p90Femur = femurLengths[(femurLengths.size * 0.90f).toInt().coerceIn(0, femurLengths.lastIndex)]
+            scaleCandidates += expectedFemurCm / p90Femur
+        }
+
+        if (scaleCandidates.isEmpty()) return lifterHeightCm / 0.70f
+        return scaleCandidates.average().toFloat().coerceIn(110f, 550f)
     }
 
     private fun analyzeSingleRep(
@@ -969,13 +1051,14 @@ object PowerliftingAnalyzer {
         aspectRatio: Float,
         calibratedFemurNormY: Float
     ): DepthSample? {
-        fun measureSide(side: BodySide): DepthSample? {
+        fun measureSide(side: BodySide): Pair<DepthSample, Float>? {
             val pose = rawPoses[frameIdx] ?: return null
             val hip = pose.hip(side) ?: return null
             val directKnee = pose.knee(side)
             if (directKnee != null) {
                 val deg = GeometryUtils.squatHipToParallelSignedDeg(hip, directKnee, aspectRatio, calibratedFemurNormY)
-                return DepthSample(deg, directlyObserved = true)
+                val dx = abs((hip.x - directKnee.x) * aspectRatio)
+                return DepthSample(deg, directlyObserved = true) to dx
             }
             val interpKnee = interpolateKneeInRep(
                 rawPoses = rawPoses,
@@ -987,22 +1070,38 @@ object PowerliftingAnalyzer {
                 maxGapUs = MAX_IN_REP_KNEE_GAP_US
             ) ?: return null
             val deg = GeometryUtils.squatHipToParallelSignedDeg(hip, interpKnee, aspectRatio, calibratedFemurNormY)
-            return DepthSample(deg, directlyObserved = false)
+            val dx = abs((hip.x - interpKnee.x) * aspectRatio)
+            return DepthSample(deg, directlyObserved = false) to dx
         }
 
-        val left = measureSide(BodySide.LEFT)
-        val right = measureSide(BodySide.RIGHT)
+        val leftPair = measureSide(BodySide.LEFT)
+        val rightPair = measureSide(BodySide.RIGHT)
 
-        if (cameraView != CameraView.PROFILE && left != null && right != null) {
-            return DepthSample(
-                deg = (left.deg + right.deg) * 0.5f,
-                directlyObserved = left.directlyObserved && right.directlyObserved
-            )
+        if (leftPair != null && rightPair != null) {
+            val (left, dxL) = leftPair
+            val (right, dxR) = rightPair
+            val maxDx = max(dxL, dxR)
+            val minDx = min(dxL, dxR)
+            if (cameraView == CameraView.FRONT && maxDx > 1e-4f && minDx >= maxDx * 0.45f && abs(left.deg - right.deg) <= 15f) {
+                return DepthSample(
+                    deg = (left.deg + right.deg) * 0.5f,
+                    directlyObserved = left.directlyObserved && right.directlyObserved
+                )
+            }
+            // Prefer the clearly profile-oriented, unobstructed thigh when the opposite leg points at the camera
+            if (dxL > dxR * 1.6f) return left
+            if (dxR > dxL * 1.6f) return right
+            if (cameraView != CameraView.PROFILE && abs(left.deg - right.deg) <= 15f) {
+                return DepthSample(
+                    deg = (left.deg + right.deg) * 0.5f,
+                    directlyObserved = left.directlyObserved && right.directlyObserved
+                )
+            }
         }
         return if (activeSide == BodySide.LEFT) {
-            left ?: right
+            leftPair?.first ?: rightPair?.first
         } else {
-            right ?: left
+            rightPair?.first ?: leftPair?.first
         }
     }
 

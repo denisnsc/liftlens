@@ -61,8 +61,11 @@ class RealVideoValidationTest {
             if (autoRes.detectedLift != expectedLift) {
                 failures += "Auto-classification failed for $label: expected $expectedLift got ${autoRes.detectedLift}"
             }
-            if (forcedRes.reps.isEmpty() && fileName != "bench_side.json" && fileName != "bad01_bench_spotter.json") {
+            if (forcedRes.reps.isEmpty() && fileName != "bench_side.json") {
                 failures += "Expected at least 1 rep for $label, got 0"
+            }
+            if (fileName == "bad01_bench_spotter.json" && forcedRes.reps.size != 1) {
+                failures += "Expected exactly 1 rep for $label, got ${forcedRes.reps.size}"
             }
         }
         assertTrue(failures.joinToString("\n"), failures.isEmpty())

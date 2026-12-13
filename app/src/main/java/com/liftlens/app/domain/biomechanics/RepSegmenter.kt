@@ -150,8 +150,13 @@ object RepSegmenter {
                 }
             }
 
-            // Local minimum within [peak..nextLimit]
+            val repAmpBefore = (signal[peak] - signal[valleyBefore]).coerceAtLeast(1e-4f)
+
+            // Local minimum within [peak..nextLimit]: once signal returns back to the pre-rep
+            // start baseline (lockout / floor) and stabilizes, stop before post-set rerack/sit-up!
+            val returnBaseline = signal[valleyBefore] + repAmpBefore * 0.12f
             var valleyAfter = peak
+            var returnedAtTs = -1L
             for (j in peak..nextLimit) {
                 if (timestampsUs[j] - timestampsUs[peak] > maxHalfRepUs && valleyAfter != peak &&
                     (signal[peak] - signal[valleyAfter]) >= effectiveMinRom * 0.55f
@@ -161,9 +166,12 @@ object RepSegmenter {
                 if (validMask[j] && signal[j] < signal[valleyAfter]) {
                     valleyAfter = j
                 }
+                if (validMask[j] && signal[j] <= returnBaseline) {
+                    if (returnedAtTs < 0L) returnedAtTs = timestampsUs[j]
+                    else if (timestampsUs[j] - returnedAtTs >= 450_000L) break
+                }
             }
 
-            val repAmpBefore = (signal[peak] - signal[valleyBefore]).coerceAtLeast(1e-4f)
             val repAmpAfter = (signal[peak] - signal[valleyAfter]).coerceAtLeast(1e-4f)
 
             // Walk BACKWARD from peak until signal first settles within 8% of the pre-rep baseline!
@@ -177,6 +185,7 @@ object RepSegmenter {
             }
             // Refine startIdx backward a couple frames to capture initial break-off if still moving monotonically
             while (startIdx > valleyBefore &&
+                validMask[startIdx - 1] &&
                 timestampsUs[peak] - timestampsUs[startIdx - 1] <= maxHalfRepUs &&
                 signal[startIdx - 1] < signal[startIdx] - repAmpBefore * 0.012f
             ) {
@@ -193,6 +202,7 @@ object RepSegmenter {
                 }
             }
             while (endIdx < valleyAfter &&
+                validMask[endIdx + 1] &&
                 timestampsUs[endIdx + 1] - timestampsUs[peak] <= maxHalfRepUs &&
                 signal[endIdx + 1] < signal[endIdx] - repAmpAfter * 0.012f
             ) {
@@ -232,10 +242,23 @@ object RepSegmenter {
                 (maxX - minX) * aspectRatio
             } else 0f
 
-            val isReasonableDuration = durationUs in 450_000L..11_000_000L && pauseUs <= 5_000_000L
-            val isNotWalking = horizSpanNormY <= maxHorizSpanNormY && horizSpanNormY <= max(vertRom * 1.15f, maxHorizSpanNormY * 0.5f)
+            val isReasonableDuration = durationUs in 550_000L..11_000_000L && pauseUs <= 5_000_000L
+            val isNotWalking = if (liftType == LiftType.BENCH) {
+                horizSpanNormY <= max(maxHorizSpanNormY, 0.22f)
+            } else {
+                horizSpanNormY <= maxHorizSpanNormY && horizSpanNormY <= max(vertRom * 1.15f, maxHorizSpanNormY * 0.5f)
+            }
+            // Require sustained turnaround support (not a 1-2 frame landmark glitch):
+            // at least 140ms of frames above 55% of rep amplitude around the peak
+            val supportThresh = signal[valleyBefore] + repAmpBefore * 0.55f
+            var supLo = peak
+            while (supLo > startIdx && (!validMask[supLo - 1] || signal[supLo - 1] >= supportThresh)) supLo--
+            var supHi = peak
+            while (supHi < endIdx && (!validMask[supHi + 1] || signal[supHi + 1] >= supportThresh)) supHi++
+            val sustainedPeakUs = timestampsUs[supHi] - timestampsUs[supLo]
+            val isNotSingleFrameGlitch = sustainedPeakUs >= 140_000L
 
-            if (isReasonableDuration && isNotWalking && peak > startIdx && vertRom >= effectiveMinRom * 0.65f) {
+            if (isReasonableDuration && isNotWalking && isNotSingleFrameGlitch && peak > startIdx && vertRom >= effectiveMinRom * 0.65f) {
                 segments += RawRepSegment(
                     repNumber = segments.size + 1,
                     startIdx = startIdx,

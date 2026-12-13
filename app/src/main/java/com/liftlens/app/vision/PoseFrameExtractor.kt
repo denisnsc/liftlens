@@ -136,6 +136,10 @@ object PoseFrameExtractor {
             var lastAnalyzedTs = -1L
             var previousBar: Point2D? = null
             var lockedSubjectX: Float? = null
+            var lockedMinX = 0.25f
+            var lockedMinY = 0.20f
+            var lockedMaxX = 0.75f
+            var lockedMaxY = 0.90f
             var lockedFrameCount = 0
 
             while (!outputDone) {
@@ -202,41 +206,69 @@ object PoseFrameExtractor {
                                     frameBitmap.recycle()
                                 }
 
-                                // Spotter-guard: if single-pose suddenly jumped > 0.22 horizontally away from
-                                // the locked primary lifter, re-detect inside a padded ROI around the lifter.
+                                // Spotter-guard: if single-pose jumped > 0.18 horizontally away from the locked
+                                // primary lifter, crop tightly to the lifter's bbox (explicitly excluding the spotter's edge).
                                 val detCenterX = torsoCenterX(landmarks)
                                 val anchorX = lockedSubjectX
                                 if (anchorX != null && lockedFrameCount >= 4 &&
-                                    (detCenterX == null || abs(detCenterX - anchorX) > 0.22f)
+                                    (detCenterX == null || abs(detCenterX - anchorX) > 0.18f)
                                 ) {
-                                    val roiHalfW = (analysisW * 0.34f).toInt().coerceAtLeast(64)
-                                    val cxPx = (anchorX * analysisW).toInt()
-                                    val rx0 = (cxPx - roiHalfW).coerceIn(0, (analysisW - 128).coerceAtLeast(0))
-                                    val rx1 = (cxPx + roiHalfW).coerceIn((rx0 + 128).coerceAtMost(analysisW), analysisW)
+                                    val padX = max(0.08f, (lockedMaxX - lockedMinX) * 0.18f)
+                                    val padY = max(0.10f, (lockedMaxY - lockedMinY) * 0.25f)
+                                    var rx0 = ((lockedMinX - padX) * analysisW).toInt().coerceIn(0, analysisW - 1)
+                                    var rx1 = ((lockedMaxX + padX) * analysisW).toInt().coerceIn(rx0 + 1, analysisW)
+                                    val ry0 = ((lockedMinY - padY) * analysisH).toInt().coerceIn(0, analysisH - 1)
+                                    val ry1 = ((lockedMaxY + padY) * analysisH).toInt().coerceIn(ry0 + 1, analysisH)
+
+                                    if (detCenterX != null && detCenterX < anchorX - 0.18f) {
+                                        // Spotter is on the LEFT -> push crop left edge past spotter
+                                        rx0 = max(rx0, ((detCenterX + 0.12f) * analysisW).toInt().coerceAtMost(rx1 - 100))
+                                    } else if (detCenterX != null && detCenterX > anchorX + 0.18f) {
+                                        // Spotter is on the RIGHT -> pull crop right edge before spotter
+                                        rx1 = min(rx1, ((detCenterX - 0.12f) * analysisW).toInt().coerceAtLeast(rx0 + 100))
+                                    }
+
                                     val rw = rx1 - rx0
-                                    if (rw >= 120) {
-                                        val crop = Bitmap.createBitmap(reusableBitmap, rx0, 0, rw, analysisH)
+                                    val rh = ry1 - ry0
+                                    if (rw >= 100 && rh >= 100) {
+                                        val crop = Bitmap.createBitmap(reusableBitmap, rx0, ry0, rw, rh)
                                         val roiLandmarks = try {
                                             val roiPose = roiFallbackDetector.process(InputImage.fromBitmap(crop, 0)).await()
-                                            convertPoseFromRoi(roiPose, rx0.toFloat(), rw.toFloat(), analysisW.toFloat(), analysisH.toFloat())
+                                            convertPoseFromRoi(
+                                                roiPose,
+                                                rx0.toFloat(), ry0.toFloat(),
+                                                rw.toFloat(), rh.toFloat(),
+                                                analysisW.toFloat(), analysisH.toFloat()
+                                            )
                                         } finally {
                                             crop.recycle()
                                         }
                                         val roiCx = torsoCenterX(roiLandmarks)
-                                        if (roiCx != null && abs(roiCx - anchorX) <= 0.22f) {
+                                        if (roiCx != null && abs(roiCx - anchorX) <= 0.18f) {
                                             landmarks = roiLandmarks
                                         }
                                     }
                                 }
 
-                                // Update running subject lock when detection is consistent
+                                // Update running subject lock & bbox when detection is consistent
                                 val finalCx = torsoCenterX(landmarks)
-                                if (finalCx != null) {
+                                val bbox = poseBoundingBox(landmarks)
+                                if (finalCx != null && bbox != null) {
                                     if (lockedSubjectX == null) {
-                                        lockedSubjectX = finalCx
-                                        lockedFrameCount = 1
-                                    } else if (abs(finalCx - lockedSubjectX!!) <= 0.22f) {
-                                        lockedSubjectX = lockedSubjectX!! * 0.88f + finalCx * 0.12f
+                                        if (abs(finalCx - 0.5f) < 0.30f || results.size >= 5) {
+                                            lockedSubjectX = finalCx
+                                            lockedMinX = bbox[0]
+                                            lockedMinY = bbox[1]
+                                            lockedMaxX = bbox[2]
+                                            lockedMaxY = bbox[3]
+                                            lockedFrameCount = 1
+                                        }
+                                    } else if (abs(finalCx - lockedSubjectX!!) <= 0.18f) {
+                                        lockedSubjectX = lockedSubjectX!! * 0.90f + finalCx * 0.10f
+                                        lockedMinX = lockedMinX * 0.90f + bbox[0] * 0.10f
+                                        lockedMinY = lockedMinY * 0.90f + bbox[1] * 0.10f
+                                        lockedMaxX = lockedMaxX * 0.90f + bbox[2] * 0.10f
+                                        lockedMaxY = lockedMaxY * 0.90f + bbox[3] * 0.10f
                                         lockedFrameCount++
                                     }
                                 }
@@ -298,10 +330,30 @@ object PoseFrameExtractor {
         return sum / pts.size
     }
 
+    private fun poseBoundingBox(pose: PoseLandmarks?): FloatArray? {
+        if (pose == null) return null
+        val pts = listOfNotNull(
+            pose.nose, pose.leftShoulder, pose.rightShoulder, pose.leftElbow, pose.rightElbow,
+            pose.leftWrist, pose.rightWrist, pose.leftHip, pose.rightHip,
+            pose.leftKnee, pose.rightKnee, pose.leftAnkle, pose.rightAnkle
+        )
+        if (pts.isEmpty()) return null
+        var minX = 1f; var minY = 1f; var maxX = 0f; var maxY = 0f
+        for (p in pts) {
+            if (p.x < minX) minX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.x > maxX) maxX = p.x
+            if (p.y > maxY) maxY = p.y
+        }
+        return floatArrayOf(minX, minY, maxX, maxY)
+    }
+
     private fun convertPoseFromRoi(
         pose: Pose,
         roiX0: Float,
+        roiY0: Float,
         roiW: Float,
+        roiH: Float,
         fullW: Float,
         fullH: Float
     ): PoseLandmarks? {
@@ -309,7 +361,7 @@ object PoseFrameExtractor {
             val landmark = pose.getPoseLandmark(type) ?: return null
             if (landmark.inFrameLikelihood < MIN_LANDMARK_CONFIDENCE) return null
             val nx = ((roiX0 + landmark.position.x.coerceIn(0f, roiW)) / fullW).coerceIn(0f, 1f)
-            val ny = (landmark.position.y / fullH).coerceIn(0f, 1f)
+            val ny = ((roiY0 + landmark.position.y.coerceIn(0f, roiH)) / fullH).coerceIn(0f, 1f)
             return Point2D(nx, ny, landmark.inFrameLikelihood)
         }
         val ls = lm(PoseLandmark.LEFT_SHOULDER)
