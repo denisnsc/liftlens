@@ -43,23 +43,37 @@ object VideoAnalysisPipeline {
         val localizedCtx = LocaleManager.localizedContext(context, config.language)
         val texts = AndroidTextProvider(localizedCtx)
 
-        if (!ModelManager.isReady(context)) {
+        if (!ModelManager.isReady(context, config.poseModel)) {
             error(localizedCtx.getString(R.string.error_models_not_ready))
         }
 
         onProgress(AnalysisProgress(localizedCtx.getString(R.string.stage_reading_metadata), 0.02f))
         val metadata = PoseFrameExtractor.readMetadata(context, inputUri)
 
+        var activeAccelLabel = ""
         onProgress(AnalysisProgress(localizedCtx.getString(R.string.stage_detecting_pose), 0.05f))
         val rawFrames = PoseFrameExtractor.extractPoses(
             context = context,
             uri = inputUri,
             metadata = metadata,
             selectedLift = config.selectedLift,
-            onProgress = { p ->
+            poseTier = config.poseModel,
+            accelerator = config.accelerator,
+            onAcceleratorActive = { accel ->
+                activeAccelLabel = accel.shortLabel
                 onProgress(
                     AnalysisProgress(
-                        localizedCtx.getString(R.string.stage_analyzing_pose_pct, (p * 100).toInt()),
+                        "${localizedCtx.getString(R.string.stage_detecting_pose)} • ${accel.shortLabel}",
+                        0.06f
+                    )
+                )
+            },
+            onProgress = { p ->
+                val base = localizedCtx.getString(R.string.stage_analyzing_pose_pct, (p * 100).toInt())
+                val stageTitle = if (activeAccelLabel.isNotEmpty()) "$base • $activeAccelLabel" else base
+                onProgress(
+                    AnalysisProgress(
+                        stageTitle,
                         0.05f + p * 0.50f
                     )
                 )

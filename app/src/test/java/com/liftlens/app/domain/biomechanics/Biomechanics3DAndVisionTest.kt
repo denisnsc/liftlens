@@ -135,6 +135,65 @@ class Biomechanics3DAndVisionTest {
     }
 
     @Test
+    fun nlfS256ReconstructAndSparsePass1AEnvelopeWorkAccurately() {
+        // Verify 256x256 NLF-S crop transform & round-trip pinhole reconstruction
+        val tx256 = NlfPinholeMath.computeCropTransform(
+            imageWidth = 1080,
+            imageHeight = 1920,
+            boxX = 280f,
+            boxY = 480f,
+            boxW = 420f,
+            boxH = 760f,
+            inputResolution = 256
+        )
+        assertEquals(256, tx256.inputResolution)
+        assertEquals(128.0, tx256.kCrop[0, 2], 1e-6)
+
+        val n = 21
+        val coords3dRelM = FloatArray(n * 3)
+        val coords2dPx = FloatArray(n * 2)
+        val uncM = FloatArray(n) { 0.08f }
+        val refM = doubleArrayOf(0.03, -0.01, 3.0)
+        for (k in 0 until n) {
+            val rx = ((k % 5) - 2) * 0.12
+            val ry = ((k / 5) - 2) * 0.20
+            val rz = ((k % 3) - 1) * 0.10
+            coords3dRelM[3 * k] = rx.toFloat()
+            coords3dRelM[3 * k + 1] = ry.toFloat()
+            coords3dRelM[3 * k + 2] = rz.toFloat()
+            coords2dPx[2 * k] = (tx256.kCrop[0, 0] * ((rx + refM[0]) / (rz + refM[2])) + tx256.kCrop[0, 2]).toFloat()
+            coords2dPx[2 * k + 1] = (tx256.kCrop[1, 1] * ((ry + refM[1]) / (rz + refM[2])) + tx256.kCrop[1, 2]).toFloat()
+        }
+        val recon = NlfPinholeMath.reconstructAbsolute(coords2dPx, coords3dRelM, uncM, tx256)
+        assertEquals(n * 3, recon.coords3dCamMm.size)
+        for (k in 0 until n) {
+            val exp = tx256.rMat.mulRowVec(
+                (coords3dRelM[3 * k] + refM[0]) * 1000.0,
+                (coords3dRelM[3 * k + 1] + refM[1]) * 1000.0,
+                (coords3dRelM[3 * k + 2] + refM[2]) * 1000.0
+            )
+            assertEquals(exp[2].toFloat(), recon.coords3dCamMm[3 * k + 2], 1.5f)
+        }
+
+        // Verify 3-fps sparse Pass 1A envelope lookup on 22-fps Pass 1B timestamps
+        val sparseTs = longArrayOf(0L, 330_000L, 660_000L, 1_000_000L, 1_330_000L, 1_660_000L, 2_000_000L)
+        val lifter = NlfPinholeMath.DetectionBox(140f, 380f, 640f, 940f, 0.9f)
+        val dets = listOf(
+            emptyList(),
+            listOf(lifter),
+            listOf(lifter),
+            listOf(lifter),
+            listOf(lifter),
+            emptyList(),
+            emptyList()
+        )
+        val plan = NlfPinholeMath.buildSparseEnvelopePlan(sparseTs, dets, 720, 1280)
+        assertNotNull(plan.envelope)
+        assertNotNull("Active mid-set 22fps timestamp must resolve locked envelope", plan.boxForTimestamp(800_000L))
+        assertNull("Post walk-out timestamp outside margin must return null", plan.boxForTimestamp(2_500_000L))
+    }
+
+    @Test
     fun native3DAutoClassifierDetectsFootEndBenchDespiteForeshortened2DTorso() {
         val dtUs = 50_000L
         val frames = List(40) { i ->

@@ -99,6 +99,14 @@
     <string name="ui_model_pack_error">Ошибка загрузки: %1$s</string>
     <string name="ui_model_pack_retry">Повторить загрузку</string>
     <string name="ui_model_download_cancelled">Загрузка приостановлена. Нажми «Повторить загрузку» для продолжения.</string>
+    <string name="ui_pose_model_section_title">3D-модель позы (на устройстве)</string>
+    <string name="ui_model_tier_fast">Быстрая 3D (NLF-S · 42 МБ)</string>
+    <string name="ui_model_tier_precision">Точная 3D (NLF-L · 237 МБ)</string>
+    <string name="ui_accelerator_section_title">Аппаратный ускоритель (Snapdragon NPU / GPU / CPU)</string>
+    <string name="ui_accel_auto">Авто (NPU)</string>
+    <string name="ui_accel_npu">Hexagon NPU</string>
+    <string name="ui_accel_gpu">Adreno GPU</string>
+    <string name="ui_accel_cpu">CPU</string>
 
     <!-- Video HUD -->
     <string name="hud_rep_active">Повтор %1$d/%2$d • %3$s</string>

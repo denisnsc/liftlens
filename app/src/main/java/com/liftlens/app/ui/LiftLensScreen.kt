@@ -73,9 +73,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liftlens.app.R
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
+import com.liftlens.app.domain.model.AcceleratorPreference
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AppLanguage
 import com.liftlens.app.domain.model.LiftType
+import com.liftlens.app.domain.model.PoseModelTier
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.SetAnalysisResult
 import com.liftlens.app.domain.model.Verdict
@@ -180,6 +182,13 @@ fun LiftLensScreen(viewModel: MainViewModel) {
             when {
                 state.inputVideoUri == null -> {
                     EmptyPickerHero(onPickVideo = { launchPicker() })
+                    ModelAndHardwareCard(
+                        selectedTier = state.config.poseModel,
+                        cachedTiers = state.cachedTiers,
+                        selectedAccel = state.config.accelerator,
+                        onSelectTier = { viewModel.selectPoseModel(it) },
+                        onSelectAccel = { viewModel.selectAccelerator(it) }
+                    )
                 }
 
                 state.isAnalyzing -> {
@@ -227,6 +236,8 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                     SetupAndLaunchSection(
                         state = state,
                         onSelectLift = { viewModel.selectLiftType(it) },
+                        onSelectPoseModel = { viewModel.selectPoseModel(it) },
+                        onSelectAccelerator = { viewModel.selectAccelerator(it) },
                         onHeightChange = { viewModel.setLifterHeight(it) },
                         onStrictChange = { viewModel.setStrictIpf(it) },
                         onToggleSkeleton = { viewModel.toggleSkeleton(it) },
@@ -506,9 +517,109 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun ModelAndHardwareCard(
+    selectedTier: PoseModelTier,
+    cachedTiers: Set<PoseModelTier>,
+    selectedAccel: AcceleratorPreference,
+    onSelectTier: (PoseModelTier) -> Unit,
+    onSelectAccel: (AcceleratorPreference) -> Unit
+) {
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
+        selectedLabelColor = AccentCyan,
+        selectedLeadingIconColor = AccentCyan
+    )
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, SurfaceElevated),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.ui_pose_model_section_title),
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+                fontSize = 14.sp
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                PoseModelTier.entries.forEach { tier ->
+                    val selected = tier == selectedTier
+                    val isCached = tier in cachedTiers
+                    val labelRes = if (tier == PoseModelTier.FAST_3D) {
+                        R.string.ui_model_tier_fast
+                    } else {
+                        R.string.ui_model_tier_precision
+                    }
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectTier(tier) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isCached) Icons.Default.Check else Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        colors = chipColors,
+                        label = {
+                            Text(
+                                text = stringResource(labelRes),
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.ui_accelerator_section_title),
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AcceleratorPreference.entries.forEach { accel ->
+                    val selected = accel == selectedAccel
+                    val labelRes = when (accel) {
+                        AcceleratorPreference.AUTO -> R.string.ui_accel_auto
+                        AcceleratorPreference.NPU -> R.string.ui_accel_npu
+                        AcceleratorPreference.GPU -> R.string.ui_accel_gpu
+                        AcceleratorPreference.CPU -> R.string.ui_accel_cpu
+                    }
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectAccel(accel) },
+                        colors = chipColors,
+                        label = {
+                            Text(
+                                text = stringResource(labelRes),
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 12.sp
+                            )
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun SetupAndLaunchSection(
     state: MainUiState,
     onSelectLift: (LiftType) -> Unit,
+    onSelectPoseModel: (PoseModelTier) -> Unit,
+    onSelectAccelerator: (AcceleratorPreference) -> Unit,
     onHeightChange: (Float) -> Unit,
     onStrictChange: (Boolean) -> Unit,
     onToggleSkeleton: (Boolean) -> Unit,
@@ -591,6 +702,14 @@ private fun SetupAndLaunchSection(
             )
         }
     }
+
+    ModelAndHardwareCard(
+        selectedTier = state.config.poseModel,
+        cachedTiers = state.cachedTiers,
+        selectedAccel = state.config.accelerator,
+        onSelectTier = onSelectPoseModel,
+        onSelectAccel = onSelectAccelerator
+    )
 
     val modelsReady = state.modelState is ModelPackState.Ready
     Button(

@@ -98,7 +98,8 @@ object NlfPinholeMath {
         val rMat: Mat3,
         /** Perspective homography mapping crop pixel [u, v, 1] -> source image pixel [sx, sy, sw]. */
         val hCropToSrc: Mat3,
-        val boxScale: Double
+        val boxScale: Double,
+        val inputResolution: Int = INPUT_RESOLUTION
     )
 
     data class ReconstructedPose(
@@ -223,13 +224,13 @@ object NlfPinholeMath {
 
         // Crop pixel -> source pixel homography: K_full * R^T * K_crop^-1
         val hCropToSrc = kFull.mul(rMat.transpose()).mul(kCrop.inverse())
-        return CropTransform(kFull, kCrop, rMat, hCropToSrc, boxScale)
+        return CropTransform(kFull, kCrop, rMat, hCropToSrc, boxScale, inputResolution)
     }
 
     /**
      * Exact replica of `ptu3d.reconstruct_absolute` + inverse crop rotation (`poses @ R`) + projection.
      *
-     * @param coords2dPx flattened `[N * 2]` predicted 2D coordinates in 384x384 crop pixels
+     * @param coords2dPx flattened `[N * 2]` predicted 2D coordinates in `[0, inputResolution]` crop pixels
      * @param coords3dRelM flattened `[N * 3]` predicted root-relative 3D coordinates in meters
      * @param uncertaintiesM `[N]` calibrated 3D uncertainties in meters (already scaled by 3.0)
      */
@@ -240,6 +241,7 @@ object NlfPinholeMath {
         transform: CropTransform
     ): ReconstructedPose {
         val n = uncertaintiesM.size
+        val procSide = transform.inputResolution
         val invKCrop = transform.kCrop.inverse()
 
         // 1. Normalized 2D coordinates in crop camera plane
@@ -247,7 +249,7 @@ object NlfPinholeMath {
         val norm2dY = DoubleArray(n)
         val valid = BooleanArray(n)
         val lo1 = STRIDE_TEST * BORDER_FACTOR_1
-        val hi1 = INPUT_RESOLUTION - STRIDE_TEST * BORDER_FACTOR_1
+        val hi1 = procSide - STRIDE_TEST * BORDER_FACTOR_1
 
         var validCount = 0
         for (k in 0 until n) {
@@ -319,7 +321,7 @@ object NlfPinholeMath {
         // 4. Mix 3D-based & 2D-backprojected estimates inside FOV (border_factor2 = 0.6),
         //    scale to mm, rotate back to original camera frame, and project to full-frame 2D pixels.
         val lo2 = STRIDE_TEST * BORDER_FACTOR_2
-        val hi2 = INPUT_RESOLUTION - STRIDE_TEST * BORDER_FACTOR_2
+        val hi2 = procSide - STRIDE_TEST * BORDER_FACTOR_2
         val out3dMm = FloatArray(n * 3)
         val out2dPx = FloatArray(n * 2)
         val outUncMm = FloatArray(n) { uncertaintiesM[it] * 1000f }
@@ -512,6 +514,55 @@ object NlfPinholeMath {
                 }
             }
         }
+    }
+
+    data class SparseEnvelopePlan(
+        val envelope: DetectionBox?,
+        val activeTimestampsUs: LongArray
+    ) {
+        /** Returns the locked envelope when [tsUs] lies within [marginUs] of an active lifter sample. */
+        fun boxForTimestamp(tsUs: Long, marginUs: Long = 500_000L): DetectionBox? {
+            val env = envelope ?: return null
+            if (activeTimestampsUs.isEmpty()) return null
+            if (tsUs < activeTimestampsUs.first() - marginUs || tsUs > activeTimestampsUs.last() + marginUs) {
+                return null
+            }
+            // Binary search nearest active timestamp
+            var lo = 0
+            var hi = activeTimestampsUs.lastIndex
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (activeTimestampsUs[mid] < tsUs) lo = mid + 1 else hi = mid
+            }
+            val dCur = abs(activeTimestampsUs[lo] - tsUs)
+            val dPrev = if (lo > 0) abs(activeTimestampsUs[lo - 1] - tsUs) else Long.MAX_VALUE
+            return if (min(dCur, dPrev) <= marginUs * 2L) env else null
+        }
+    }
+
+    /**
+     * Builds a locked full-set lifter envelope from sparse Pass 1A person detections (~3 fps)
+     * so Pass 1A runs ~7x faster while giving every Pass 1B frame (~22 fps) the exact same
+     * full-set locked crop box.
+     */
+    fun buildSparseEnvelopePlan(
+        timestampsUs: LongArray,
+        frameDetections: List<List<DetectionBox>>,
+        imageWidth: Int,
+        imageHeight: Int
+    ): SparseEnvelopePlan {
+        if (timestampsUs.isEmpty() || frameDetections.isEmpty()) {
+            return SparseEnvelopePlan(null, LongArray(0))
+        }
+        val locked = buildLockedEnvelopeBoxes(frameDetections, imageWidth, imageHeight)
+        val env = locked.firstOrNull { it != null }
+        val activeTs = ArrayList<Long>(locked.size)
+        for (i in locked.indices) {
+            if (locked[i] != null && i < timestampsUs.size) {
+                activeTs += timestampsUs[i]
+            }
+        }
+        return SparseEnvelopePlan(env, activeTs.toLongArray())
     }
 
     fun boxIoU(a: DetectionBox, b: DetectionBox): Float {

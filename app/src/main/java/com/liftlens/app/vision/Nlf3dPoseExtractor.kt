@@ -8,29 +8,31 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import com.liftlens.app.domain.model.AcceleratorPreference
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.Point3D
 import com.liftlens.app.domain.model.PoseLandmarks
 import com.liftlens.app.domain.model.PoseLandmarks3D
+import com.liftlens.app.domain.model.PoseModelTier
 import java.io.Closeable
 import java.nio.FloatBuffer
 import kotlin.math.exp
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
- * On-device ONNX Runtime inference engine for:
- * 1) `yolox_tiny_person_fp16.onnx` (416x416 top-left letterbox person detector)
- * 2) `nlf_l_21pt_fp16.onnx` (384x384 perspective-warped 21-point 3D pose + SMPL IPF surface model)
- *
- * All model files are loaded from [ModelManager]'s local cache (never bundled in the APK).
+ * On-device ONNX Runtime inference engine supporting both switchable 3D NLF tiers
+ * (`FAST_3D` NLF-S 256x256 and `PRECISION_3D` NLF-L 384x384) accelerated via
+ * Qualcomm QNN Hexagon HTP NPU / Adreno GPU (with automatic XNNPACK CPU fallback).
  */
 class Nlf3dPoseExtractor private constructor(
     private val env: OrtEnvironment,
     private val personSession: OrtSession,
-    private val nlfSession: OrtSession
+    private val nlfSession: OrtSession,
+    val poseTier: PoseModelTier,
+    val poseAccelerator: ActiveAccelerator
 ) : Closeable {
 
+    private val nlfSize: Int = poseTier.inputResolution
     private val personInputName: String = personSession.inputNames.first()
     private val nlfInputName: String = nlfSession.inputNames.first()
 
@@ -40,7 +42,7 @@ class Nlf3dPoseExtractor private constructor(
     private val yoloxPixels = IntArray(YOLOX_SIZE * YOLOX_SIZE)
     private val yoloxInput = FloatArray(3 * YOLOX_SIZE * YOLOX_SIZE)
 
-    private val nlfInput = FloatArray(3 * NLF_SIZE * NLF_SIZE)
+    private val nlfInput = FloatArray(3 * nlfSize * nlfSize)
     private var srcPixels = IntArray(0)
 
     data class PoseExtractionOutput(
@@ -48,9 +50,6 @@ class Nlf3dPoseExtractor private constructor(
         val pose3d: PoseLandmarks3D
     )
 
-    /**
-     * Detects person bounding boxes in upright [bitmap] pixel coordinates using YOLOX-tiny.
-     */
     fun detectPersons(bitmap: Bitmap, scoreThreshold: Float = 0.35f): List<NlfPinholeMath.DetectionBox> {
         val srcW = bitmap.width
         val srcH = bitmap.height
@@ -58,7 +57,6 @@ class Nlf3dPoseExtractor private constructor(
         val dstW = (srcW * ratio).toInt().coerceIn(1, YOLOX_SIZE)
         val dstH = (srcH * ratio).toInt().coerceIn(1, YOLOX_SIZE)
 
-        // Exact rtmlib YOLOX preprocessing: top-left 114-padded BGR float32 in [0, 255]
         yoloxCanvas.drawColor(Color.rgb(114, 114, 114))
         yoloxCanvas.drawBitmap(bitmap, Rect(0, 0, srcW, srcH), Rect(0, 0, dstW, dstH), null)
         yoloxBitmap.getPixels(yoloxPixels, 0, YOLOX_SIZE, 0, 0, YOLOX_SIZE, YOLOX_SIZE)
@@ -66,7 +64,6 @@ class Nlf3dPoseExtractor private constructor(
         val planeSize = YOLOX_SIZE * YOLOX_SIZE
         for (i in 0 until planeSize) {
             val px = yoloxPixels[i]
-            // YOLOX HumanArt expects BGR channel order in [0..255]
             yoloxInput[i] = (px and 0xFF).toFloat()
             yoloxInput[planeSize + i] = ((px ushr 8) and 0xFF).toFloat()
             yoloxInput[2 * planeSize + i] = ((px ushr 16) and 0xFF).toFloat()
@@ -102,9 +99,6 @@ class Nlf3dPoseExtractor private constructor(
         }
     }
 
-    /**
-     * Runs NLF-L 21-point 3D pose estimation on [bitmap] using the perspective-warped crop for [box].
-     */
     fun estimatePose3D(bitmap: Bitmap, box: NlfPinholeMath.DetectionBox): PoseExtractionOutput? {
         val w = bitmap.width
         val h = bitmap.height
@@ -114,7 +108,8 @@ class Nlf3dPoseExtractor private constructor(
             boxX = box.x0,
             boxY = box.y0,
             boxW = box.width,
-            boxH = box.height
+            boxH = box.height,
+            inputResolution = nlfSize
         )
 
         if (srcPixels.size != w * h) {
@@ -122,17 +117,16 @@ class Nlf3dPoseExtractor private constructor(
         }
         bitmap.getPixels(srcPixels, 0, w, 0, 0, w, h)
 
-        // Bilinear perspective warp matching NLF crop homography H_cropToSrc (384x384 RGB in [0, 1])
         warpPerspectiveRgbToNchw(
             src = srcPixels,
             srcW = w,
             srcH = h,
             hMat = transform.hCropToSrc,
             dstNchw = nlfInput,
-            dstSize = NLF_SIZE
+            dstSize = nlfSize
         )
 
-        val shape = longArrayOf(1L, 3L, NLF_SIZE.toLong(), NLF_SIZE.toLong())
+        val shape = longArrayOf(1L, 3L, nlfSize.toLong(), nlfSize.toLong())
         val c2Flat = FloatArray(NUM_POINTS * 2)
         val c3Flat = FloatArray(NUM_POINTS * 3)
         val uncFlat = FloatArray(NUM_POINTS)
@@ -158,7 +152,6 @@ class Nlf3dPoseExtractor private constructor(
             val nx = (recon.coords2dFullPx[2 * idx] / fullW).coerceIn(0f, 1f)
             val ny = (recon.coords2dFullPx[2 * idx + 1] / fullH).coerceIn(0f, 1f)
             val uncMm = recon.uncertaintiesMm[idx]
-            // Calibrated smooth confidence mapping: 60mm -> ~0.95, 220mm -> ~0.50, 450mm -> ~0.08
             val conf = exp(-((uncMm.coerceAtLeast(0f) / 260f) * (uncMm.coerceAtLeast(0f) / 260f))).coerceIn(0.05f, 0.99f)
             return Point2D(nx, ny, conf)
         }
@@ -170,53 +163,32 @@ class Nlf3dPoseExtractor private constructor(
             uncMm = recon.uncertaintiesMm[idx]
         )
 
-        // Exact 21-point ordering frozen in tools/export_nlf_onnx.py (LL_21_NAMES)
         val pose2d = PoseLandmarks(
             nose = pt2(0),
-            leftShoulder = pt2(1),
-            rightShoulder = pt2(2),
-            leftElbow = pt2(3),
-            rightElbow = pt2(4),
-            leftWrist = pt2(5),
-            rightWrist = pt2(6),
-            leftHip = pt2(7),
-            rightHip = pt2(8),
-            leftKnee = pt2(9),
-            rightKnee = pt2(10),
-            leftAnkle = pt2(11),
-            rightAnkle = pt2(12),
-            leftHeel = pt2(13),
-            rightHeel = pt2(14),
-            leftFootIndex = pt2(15),
-            rightFootIndex = pt2(16),
-            leftThighCrease = pt2(17),
-            rightThighCrease = pt2(18),
-            leftPatellaTop = pt2(19),
-            rightPatellaTop = pt2(20)
+            leftShoulder = pt2(1), rightShoulder = pt2(2),
+            leftElbow = pt2(3), rightElbow = pt2(4),
+            leftWrist = pt2(5), rightWrist = pt2(6),
+            leftHip = pt2(7), rightHip = pt2(8),
+            leftKnee = pt2(9), rightKnee = pt2(10),
+            leftAnkle = pt2(11), rightAnkle = pt2(12),
+            leftHeel = pt2(13), rightHeel = pt2(14),
+            leftFootIndex = pt2(15), rightFootIndex = pt2(16),
+            leftThighCrease = pt2(17), rightThighCrease = pt2(18),
+            leftPatellaTop = pt2(19), rightPatellaTop = pt2(20)
         )
 
         val pose3d = PoseLandmarks3D(
             nose = pt3(0),
-            leftShoulder = pt3(1),
-            rightShoulder = pt3(2),
-            leftElbow = pt3(3),
-            rightElbow = pt3(4),
-            leftWrist = pt3(5),
-            rightWrist = pt3(6),
-            leftHip = pt3(7),
-            rightHip = pt3(8),
-            leftKnee = pt3(9),
-            rightKnee = pt3(10),
-            leftAnkle = pt3(11),
-            rightAnkle = pt3(12),
-            leftHeel = pt3(13),
-            rightHeel = pt3(14),
-            leftFootIndex = pt3(15),
-            rightFootIndex = pt3(16),
-            leftThighCrease = pt3(17),
-            rightThighCrease = pt3(18),
-            leftPatellaTop = pt3(19),
-            rightPatellaTop = pt3(20)
+            leftShoulder = pt3(1), rightShoulder = pt3(2),
+            leftElbow = pt3(3), rightElbow = pt3(4),
+            leftWrist = pt3(5), rightWrist = pt3(6),
+            leftHip = pt3(7), rightHip = pt3(8),
+            leftKnee = pt3(9), rightKnee = pt3(10),
+            leftAnkle = pt3(11), rightAnkle = pt3(12),
+            leftHeel = pt3(13), rightHeel = pt3(14),
+            leftFootIndex = pt3(15), rightFootIndex = pt3(16),
+            leftThighCrease = pt3(17), rightThighCrease = pt3(18),
+            leftPatellaTop = pt3(19), rightPatellaTop = pt3(20)
         )
 
         return PoseExtractionOutput(pose2d, pose3d)
@@ -230,42 +202,54 @@ class Nlf3dPoseExtractor private constructor(
 
     companion object {
         private const val YOLOX_SIZE = 416
-        private const val NLF_SIZE = NlfPinholeMath.INPUT_RESOLUTION
         private const val NUM_POINTS = 21
 
-        fun create(context: Context): Nlf3dPoseExtractor {
+        fun create(
+            context: Context,
+            tier: PoseModelTier,
+            accelerator: AcceleratorPreference
+        ): Nlf3dPoseExtractor {
             val personFile = ModelManager.resolveModelFile(context, ModelManager.PERSON_DETECTOR)
                 ?: error("Person detector model not downloaded yet")
-            val nlfFile = ModelManager.resolveModelFile(context, ModelManager.NLF_L_POSE)
-                ?: error("NLF-L 3D pose model not downloaded yet")
+            val poseSpec = ModelManager.poseSpec(tier)
+            val nlfFile = ModelManager.resolveModelFile(context, poseSpec)
+                ?: error("${poseSpec.displayName} not downloaded yet")
 
             val env = OrtEnvironment.getEnvironment()
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
 
-            fun buildOptions(): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(threads)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                runCatching { addXnnpack(emptyMap()) }
-            }
+            // YOLOX has dynamic NMS output shape -> always run on fast XNNPACK CPU (~3 fps Pass 1A)
+            val personManaged = OrtSessionFactory.createSession(
+                context = context,
+                env = env,
+                modelFile = personFile,
+                preference = AcceleratorPreference.CPU,
+                allowQnn = false
+            )
 
-            val personSession = buildOptions().use { opts ->
-                env.createSession(personFile.absolutePath, opts)
-            }
-            val nlfSession = try {
-                buildOptions().use { opts ->
-                    env.createSession(nlfFile.absolutePath, opts)
-                }
+            // NLF-S / NLF-L have 100% static shapes -> accelerate via QNN Hexagon NPU / Adreno GPU!
+            val nlfManaged = try {
+                OrtSessionFactory.createSession(
+                    context = context,
+                    env = env,
+                    modelFile = nlfFile,
+                    preference = accelerator,
+                    allowQnn = true,
+                    cacheKey = poseSpec.id
+                )
             } catch (e: Exception) {
-                personSession.close()
+                personManaged.session.close()
                 throw e
             }
 
-            return Nlf3dPoseExtractor(env, personSession, nlfSession)
+            return Nlf3dPoseExtractor(
+                env = env,
+                personSession = personManaged.session,
+                nlfSession = nlfManaged.session,
+                poseTier = tier,
+                poseAccelerator = nlfManaged.accelerator
+            )
         }
 
-        /**
-         * Fast bilinear perspective warp from ARGB source pixels to `[1, 3, dstSize, dstSize]` RGB [0, 1].
-         */
         internal fun warpPerspectiveRgbToNchw(
             src: IntArray,
             srcW: Int,

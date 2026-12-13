@@ -6,9 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.liftlens.app.R
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
+import com.liftlens.app.domain.model.AcceleratorPreference
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AppLanguage
 import com.liftlens.app.domain.model.LiftType
+import com.liftlens.app.domain.model.PoseModelTier
 import com.liftlens.app.domain.model.RawFrameData
 import com.liftlens.app.domain.model.SetAnalysisResult
 import com.liftlens.app.localization.AndroidTextProvider
@@ -34,6 +36,7 @@ data class MainUiState(
     val inputFromTelegram: Boolean = false,
     val config: AnalysisConfig = AnalysisConfig(),
     val modelState: ModelPackState = ModelPackState.Checking,
+    val cachedTiers: Set<PoseModelTier> = emptySet(),
     val isAnalyzing: Boolean = false,
     val progress: AnalysisProgress = AnalysisProgress("", 0f),
     val result: SetAnalysisResult? = null,
@@ -47,7 +50,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(
         MainUiState(
-            config = AnalysisConfig(language = LocaleManager.currentLanguage(AppLanguage.EN))
+            config = AnalysisConfig(
+                language = LocaleManager.currentLanguage(AppLanguage.EN),
+                poseModel = ModelManager.getSelectedTier(application),
+                accelerator = ModelManager.getSelectedAccelerator(application)
+            ),
+            cachedTiers = computeCachedTiers(application)
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -61,22 +69,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ensureModelsReadyOnStart()
     }
 
+    private fun computeCachedTiers(app: Application = getApplication()): Set<PoseModelTier> =
+        PoseModelTier.entries.filter { ModelManager.isPoseModelCached(app, it) }.toSet()
+
     /**
-     * Checks locally cached FP16 ONNX models on app launch and automatically downloads
-     * missing models once for offline 3D analysis.
+     * Checks locally cached FP16 ONNX models for the currently selected [PoseModelTier]
+     * and automatically downloads missing models once for offline 3D analysis.
      */
-    fun ensureModelsReadyOnStart() {
-        if (modelDownloadJob?.isActive == true) return
+    fun ensureModelsReadyOnStart(targetTier: PoseModelTier = _uiState.value.config.poseModel) {
+        modelDownloadJob?.cancel()
         val app = getApplication<Application>()
-        if (ModelManager.isReady(app)) {
-            _uiState.update { it.copy(modelState = ModelPackState.Ready) }
+        val cached = computeCachedTiers(app)
+        if (ModelManager.isReady(app, targetTier)) {
+            _uiState.update { it.copy(modelState = ModelPackState.Ready, cachedTiers = cached) }
             return
         }
         modelDownloadJob = viewModelScope.launch {
-            ModelManager.ensureModelsDownloaded(app) { state ->
-                _uiState.update { it.copy(modelState = state) }
+            ModelManager.ensureModelsDownloaded(app, targetTier) { state ->
+                _uiState.update {
+                    it.copy(
+                        modelState = state,
+                        cachedTiers = if (state is ModelPackState.Ready) computeCachedTiers(app) else it.cachedTiers
+                    )
+                }
             }
         }
+    }
+
+    fun selectPoseModel(tier: PoseModelTier) {
+        if (_uiState.value.isAnalyzing) return
+        val app = getApplication<Application>()
+        ModelManager.setSelectedTier(app, tier)
+        _uiState.update {
+            it.copy(
+                config = it.config.copy(poseModel = tier),
+                cachedTiers = computeCachedTiers(app),
+                errorMessage = null
+            )
+        }
+        ensureModelsReadyOnStart(tier)
+    }
+
+    fun selectAccelerator(pref: AcceleratorPreference) {
+        if (_uiState.value.isAnalyzing) return
+        val app = getApplication<Application>()
+        ModelManager.setSelectedAccelerator(app, pref)
+        _uiState.update { it.copy(config = it.config.copy(accelerator = pref)) }
     }
 
     fun cancelModelDownload() {
@@ -172,8 +210,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val uri = state.inputVideoUri ?: return
         val localizedCtx = LocaleManager.localizedContext(getApplication(), state.config.language)
-        if (!ModelManager.isReady(getApplication())) {
-            ensureModelsReadyOnStart()
+        if (!ModelManager.isReady(getApplication(), state.config.poseModel)) {
+            ensureModelsReadyOnStart(state.config.poseModel)
             _uiState.update {
                 it.copy(errorMessage = localizedCtx.getString(R.string.error_models_not_ready))
             }
@@ -237,7 +275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cachedRawFrames = null
         cachedMetadata = null
         _uiState.update {
-            MainUiState(config = it.config, modelState = it.modelState)
+            MainUiState(config = it.config, modelState = it.modelState, cachedTiers = it.cachedTiers)
         }
     }
 

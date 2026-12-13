@@ -99,6 +99,14 @@
     <string name="ui_model_pack_error">Download fehlgeschlagen: %1$s</string>
     <string name="ui_model_pack_retry">Erneut versuchen</string>
     <string name="ui_model_download_cancelled">Download pausiert. Tippe auf Erneut versuchen zum Fortsetzen.</string>
+    <string name="ui_pose_model_section_title">3D-Pose-Modell (Lokal)</string>
+    <string name="ui_model_tier_fast">Schnell 3D (NLF-S · 42 MB)</string>
+    <string name="ui_model_tier_precision">Präzision 3D (NLF-L · 237 MB)</string>
+    <string name="ui_accelerator_section_title">Hardwarebeschleuniger (Snapdragon NPU / GPU / CPU)</string>
+    <string name="ui_accel_auto">Auto (NPU)</string>
+    <string name="ui_accel_npu">Hexagon NPU</string>
+    <string name="ui_accel_gpu">Adreno GPU</string>
+    <string name="ui_accel_cpu">CPU</string>
 
     <!-- Video HUD -->
     <string name="hud_rep_active">Wdh. %1$d/%2$d • %3$s</string>

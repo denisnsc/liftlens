@@ -1,6 +1,8 @@
 package com.liftlens.app.vision
 
 import android.content.Context
+import com.liftlens.app.domain.model.AcceleratorPreference
+import com.liftlens.app.domain.model.PoseModelTier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -36,14 +38,14 @@ sealed interface ModelPackState {
 }
 
 /**
- * Manages the downloadable FP16 ONNX model pack (NOT bundled in the APK).
+ * Manages the downloadable FP16 ONNX model packs (NOT bundled in the APK).
  *
- * Models are downloaded once on first launch into private app storage (`filesDir/models/`)
- * with resumable HTTP Range support, redirect handling, and SHA-256 verification. Once cached,
- * LiftLens runs 100% offline with zero network calls.
+ * Supports switching on-device between:
+ * - [PoseModelTier.FAST_3D]: `nlf_s_21pt_fp16.onnx` (42.1 MB, 256x256 — ~9x faster)
+ * - [PoseModelTier.PRECISION_3D]: `nlf_l_21pt_fp16.onnx` (236.6 MB, 384x384 — highest precision)
  *
- * Developer convenience: if valid model files are pre-pushed to `getExternalFilesDir("models")`
- * via ADB, [ModelManager] automatically imports/uses them without requiring network access.
+ * Shared detectors (`yolox_tiny_person_fp16.onnx`, `plate_320_fp16.onnx`) are downloaded once and
+ * reused across both 3D pose tiers. Once cached in `filesDir/models/`, everything runs 100% offline.
  */
 object ModelManager {
 
@@ -52,13 +54,23 @@ object ModelManager {
 
     private const val PREFS_NAME = "liftlens_model_prefs"
     private const val KEY_CUSTOM_BASE_URL = "custom_model_base_url"
+    private const val KEY_SELECTED_TIER = "selected_pose_tier"
+    private const val KEY_SELECTED_ACCEL = "selected_accelerator"
     private const val CONNECT_TIMEOUT_MS = 20_000
     private const val READ_TIMEOUT_MS = 30_000
     private const val MAX_REDIRECTS = 6
 
+    val NLF_S_POSE = ModelSpec(
+        id = "nlf_s_21pt",
+        displayName = "Fast 3D NLF-S (FP16)",
+        filename = "nlf_s_21pt_fp16.onnx",
+        expectedSizeBytes = 42_133_112L,
+        sha256 = "535c032f0b9f6ae171976fc3650bc0f8eee67693deb3e4328e35601250c8d4dd"
+    )
+
     val NLF_L_POSE = ModelSpec(
         id = "nlf_l_21pt",
-        displayName = "NLF-L 3D Pose (FP16)",
+        displayName = "Precision 3D NLF-L (FP16)",
         filename = "nlf_l_21pt_fp16.onnx",
         expectedSizeBytes = 236_585_184L,
         sha256 = "240d2d2fb1d493a4857f1db1ce5f80358d8d27ff1114b658f8e952a8a010b03d"
@@ -80,16 +92,51 @@ object ModelManager {
         sha256 = "dbb2b4ede5fbc151419b572e6d2ae697aeb99847f31daf90a4c3034bf3464454"
     )
 
-    /** Order downloads smallest detectors first so progress feels immediately responsive. */
-    val REQUIRED_MODELS: List<ModelSpec> = listOf(
+    fun poseSpec(tier: PoseModelTier): ModelSpec = when (tier) {
+        PoseModelTier.FAST_3D -> NLF_S_POSE
+        PoseModelTier.PRECISION_3D -> NLF_L_POSE
+    }
+
+    fun requiredModelsFor(tier: PoseModelTier): List<ModelSpec> = listOf(
         PERSON_DETECTOR,
         BARBELL_PLATE,
-        NLF_L_POSE
+        poseSpec(tier)
     )
 
-    val TOTAL_PACK_BYTES: Long = REQUIRED_MODELS.sumOf { it.expectedSizeBytes }
+    fun totalPackBytesFor(tier: PoseModelTier): Long =
+        requiredModelsFor(tier).sumOf { it.expectedSizeBytes }
 
     fun modelsDir(context: Context): File = File(context.filesDir, "models").apply { mkdirs() }
+
+    fun getSelectedTier(context: Context): PoseModelTier {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_SELECTED_TIER, null)
+        if (saved != null) {
+            return runCatching { PoseModelTier.valueOf(saved) }.getOrDefault(PoseModelTier.FAST_3D)
+        }
+        // Preserve Precision 3D seamlessly for users upgrading from v2.0.0 who already downloaded NLF-L
+        if (isPoseModelCached(context, PoseModelTier.PRECISION_3D) && !isPoseModelCached(context, PoseModelTier.FAST_3D)) {
+            return PoseModelTier.PRECISION_3D
+        }
+        return PoseModelTier.FAST_3D
+    }
+
+    fun setSelectedTier(context: Context, tier: PoseModelTier) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_SELECTED_TIER, tier.name).apply()
+    }
+
+    fun getSelectedAccelerator(context: Context): AcceleratorPreference {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_SELECTED_ACCEL, null)
+        return saved?.let { runCatching { AcceleratorPreference.valueOf(it) }.getOrNull() }
+            ?: AcceleratorPreference.AUTO
+    }
+
+    fun setSelectedAccelerator(context: Context, pref: AcceleratorPreference) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_SELECTED_ACCEL, pref.name).apply()
+    }
 
     fun getBaseUrl(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -123,7 +170,11 @@ object ModelManager {
         return null
     }
 
-    fun isReady(context: Context): Boolean = REQUIRED_MODELS.all { resolveModelFile(context, it) != null }
+    fun isPoseModelCached(context: Context, tier: PoseModelTier): Boolean =
+        resolveModelFile(context, poseSpec(tier)) != null
+
+    fun isReady(context: Context, tier: PoseModelTier = getSelectedTier(context)): Boolean =
+        requiredModelsFor(tier).all { resolveModelFile(context, it) != null }
 
     fun isValidCachedFile(file: File, spec: ModelSpec): Boolean {
         if (!file.exists() || !file.isFile) return false
@@ -131,39 +182,32 @@ object ModelManager {
     }
 
     /**
-     * Ensures all required FP16 ONNX models are downloaded and verified on disk.
+     * Ensures all required FP16 ONNX models for [tier] are downloaded and verified on disk.
      * Supports resumable downloads (`Range` header) and atomic rename on SHA-256 verification.
      */
     suspend fun ensureModelsDownloaded(
         context: Context,
+        tier: PoseModelTier,
         onState: (ModelPackState) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
-        if (isReady(context)) {
+        if (isReady(context, tier)) {
             onState(ModelPackState.Ready)
             return@withContext true
         }
 
+        val required = requiredModelsFor(tier)
         val dir = modelsDir(context)
         val baseUrl = getBaseUrl(context)
+
+        val pending = required.filter { resolveModelFile(context, it) == null }
+        val totalDownloadBytes = pending.sumOf { it.expectedSizeBytes }
         var completedPriorBytes = 0L
 
-        // Pre-count already-present models so progress bar starts accurately
-        val pending = mutableListOf<ModelSpec>()
-        for (spec in REQUIRED_MODELS) {
-            if (resolveModelFile(context, spec) != null) {
-                completedPriorBytes += spec.expectedSizeBytes
-            } else {
-                pending += spec
-            }
-        }
-
         try {
-            val totalModels = REQUIRED_MODELS.size
-            var modelIdx = totalModels - pending.size
-
-            for (spec in pending) {
+            val totalModels = pending.size
+            for ((idx, spec) in pending.withIndex()) {
                 coroutineContext.ensureActive()
-                modelIdx++
+                val modelIdx = idx + 1
                 val dstFile = File(dir, spec.filename)
                 val partFile = File(dir, "${spec.filename}.part")
 
@@ -180,7 +224,7 @@ object ModelManager {
                         currentModelIndex = modelIdx,
                         totalModels = totalModels,
                         downloadedBytes = completedPriorBytes + existingPartBytes,
-                        totalBytes = TOTAL_PACK_BYTES
+                        totalBytes = totalDownloadBytes
                     )
                 )
 
@@ -195,14 +239,13 @@ object ModelManager {
                                 currentModelName = spec.displayName,
                                 currentModelIndex = modelIdx,
                                 totalModels = totalModels,
-                                downloadedBytes = (completedPriorBytes + fileBytes).coerceAtMost(TOTAL_PACK_BYTES),
-                                totalBytes = TOTAL_PACK_BYTES
+                                downloadedBytes = (completedPriorBytes + fileBytes).coerceAtMost(totalDownloadBytes),
+                                totalBytes = totalDownloadBytes
                             )
                         )
                     }
                 )
 
-                // Verify exact byte size & SHA-256 checksum
                 if (partFile.length() != spec.expectedSizeBytes) {
                     val got = partFile.length()
                     partFile.delete()
@@ -249,7 +292,7 @@ object ModelManager {
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS
                     instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "LiftLens-Android/2.0")
+                    setRequestProperty("User-Agent", "LiftLens-Android/2.1")
                     if (resumeFrom > 0L) {
                         setRequestProperty("Range", "bytes=$resumeFrom-")
                     }

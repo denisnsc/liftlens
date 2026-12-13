@@ -12,8 +12,8 @@ android {
         applicationId = "com.liftlens.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.0.0"
+        versionCode = 8
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -57,12 +57,17 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
+            include("arm64-v8a")
             isUniversalApk = true
         }
     }
 
     packaging {
+        jniLibs {
+            // Required so Qualcomm Hexagon DSP FastRPC (ADSP_LIBRARY_PATH) can dlopen
+            // libQnnHtp.so & libQnnHtpV79Skel.so directly from nativeLibraryDir on Android 12-16.
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -85,9 +90,10 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // On-device ONNX Runtime for downloaded FP16 3D NLF-L pose + person + barbell plate models
-    // (Models are NOT bundled in the APK — downloaded once on first start for offline use)
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+    // On-device ONNX Runtime with Qualcomm QNN Execution Provider (Hexagon HTP NPU + Adreno GPU
+    // on Snapdragon devices like Galaxy S25 Ultra, with automatic XNNPACK CPU fallback elsewhere).
+    // Models are NOT bundled in the APK — downloaded on demand for offline use.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.24.3")
 
     // Smooth playback of input and annotated videos
     implementation("androidx.media3:media3-exoplayer:1.5.1")

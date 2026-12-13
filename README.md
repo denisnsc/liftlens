@@ -13,7 +13,7 @@ Share a **Squat**, **Bench Press**, or **Deadlift** video (single or multi-rep) 
 ## Features
 
 - **Multi-Language Support (`EN` / `DE` / `RU`)** — English by default, with an instant in-app switcher translating the UI, video HUD overlay, and Telegram technique breakdown.
-- **Native 3D On-Device AI (Downloaded Once, 100% Offline Thereafter)** — slim APK (~38 MB) downloads a one-time FP16 ONNX model pack (~307 MB) on first launch: **NLF-L v0.3.2 (21-pt 3D pose + 4 SMPL IPF surface vertices)**, **YOLOX-tiny** locked-envelope lifter tracker, and **RF-DETR** barbell near-plate detector running locally via ONNX Runtime. Zero servers or API keys.
+- **Native 3D On-Device AI with Switchable Models & Snapdragon NPU/GPU Acceleration** — slim APK downloads a one-time FP16 ONNX pack on first launch, with an in-app switcher between **Fast 3D (`NLF-S`, 42 MB, ~9× faster)** and **Precision 3D (`NLF-L`, 237 MB)** plus **YOLOX-tiny** locked-envelope lifter tracking and **RF-DETR** barbell near-plate detection. Accelerated on Qualcomm Snapdragon **Hexagon HTP NPU / Adreno GPU** (including Snapdragon 8 Elite / Galaxy S25 Ultra) via `onnxruntime-android-qnn` with automatic XNNPACK CPU fallback. Zero servers or API keys.
 - **Two-Way Telegram Workflow**
   - **Telegram → LiftLens**: tap **Share → LiftLens** on any video inside a Telegram chat.
   - **LiftLens → Telegram**: one-tap **Send to Telegram** shares the rendered H.264 MP4 (preserving original audio) together with the formatted technique breakdown (and copies the text to the clipboard as a backup).

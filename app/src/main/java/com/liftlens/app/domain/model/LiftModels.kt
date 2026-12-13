@@ -33,6 +33,26 @@ enum class Verdict(val emoji: String) {
 }
 
 /**
+ * Selectable on-device 3D pose model tier (both share the exact 21-point 3D + 4 SMPL IPF surface head).
+ */
+enum class PoseModelTier(val inputResolution: Int) {
+    /** NLF-S v0.2.2 (256x256, ~42 MB FP16) — ~9x faster than NLF-L, great for everyday sets. */
+    FAST_3D(256),
+    /** NLF-L v0.3.2 (384x384, ~237 MB FP16) — maximum 3D precision for heavy singles / comp checks. */
+    PRECISION_3D(384)
+}
+
+/**
+ * Selectable on-device hardware accelerator for ONNX Runtime.
+ */
+enum class AcceleratorPreference {
+    AUTO,
+    NPU,
+    GPU,
+    CPU
+}
+
+/**
  * Normalized 2D point in upright frame coordinates: x in [0, 1] left->right, y in [0, 1] top->bottom.
  */
 data class Point2D(
@@ -209,6 +229,8 @@ data class RepMetrics(
 data class AnalysisConfig(
     val selectedLift: LiftType = LiftType.AUTO,
     val language: AppLanguage = AppLanguage.EN,
+    val poseModel: PoseModelTier = PoseModelTier.FAST_3D,
+    val accelerator: AcceleratorPreference = AcceleratorPreference.AUTO,
     val lifterHeightCm: Float = 175f,
     val strictIpfJudgeMode: Boolean = true,
     val drawSkeleton: Boolean = true,

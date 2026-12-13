@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import com.liftlens.app.domain.model.AcceleratorPreference
 import com.liftlens.app.domain.model.Point2D
 import java.io.Closeable
 import java.nio.FloatBuffer
@@ -165,18 +166,21 @@ class BarbellPlateDetector private constructor(
 
         private fun sigmoid(x: Float): Float = (1.0 / (1.0 + exp(-x.toDouble()))).toFloat()
 
-        fun create(context: Context): BarbellPlateDetector? {
+        fun create(
+            context: Context,
+            accelerator: AcceleratorPreference = AcceleratorPreference.AUTO
+        ): BarbellPlateDetector? {
             val file = ModelManager.resolveModelFile(context, ModelManager.BARBELL_PLATE) ?: return null
             val env = OrtEnvironment.getEnvironment()
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val session = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(threads)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                runCatching { addXnnpack(emptyMap()) }
-            }.use { opts ->
-                env.createSession(file.absolutePath, opts)
-            }
-            return BarbellPlateDetector(env, session)
+            val managed = OrtSessionFactory.createSession(
+                context = context,
+                env = env,
+                modelFile = file,
+                preference = accelerator,
+                allowQnn = true,
+                cacheKey = ModelManager.BARBELL_PLATE.id
+            )
+            return BarbellPlateDetector(env, managed.session)
         }
     }
 }

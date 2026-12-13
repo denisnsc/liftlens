@@ -9,10 +9,12 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.opengl.GLES20
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
+import com.liftlens.app.domain.model.AcceleratorPreference
 import com.liftlens.app.domain.model.BodySide
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseModelTier
 import com.liftlens.app.domain.model.RawFrameData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
@@ -43,7 +45,8 @@ data class VideoMetadata(
 object PoseFrameExtractor {
 
     private const val MAX_ANALYSIS_DIM = 720
-    private const val MIN_ANALYSIS_INTERVAL_US = 45_000L // ~22 fps max analysis rate
+    private const val PASS1A_INTERVAL_US = 330_000L // ~3 fps sparse person detection for fast envelope lock
+    private const val MIN_ANALYSIS_INTERVAL_US = 45_000L // full ~22 fps analysis rate in Pass 1B
 
     fun readMetadata(context: Context, uri: Uri): VideoMetadata {
         val retriever = MediaMetadataRetriever()
@@ -78,17 +81,22 @@ object PoseFrameExtractor {
         uri: Uri,
         metadata: VideoMetadata,
         selectedLift: LiftType,
+        poseTier: PoseModelTier = PoseModelTier.FAST_3D,
+        accelerator: AcceleratorPreference = AcceleratorPreference.AUTO,
+        onAcceleratorActive: (ActiveAccelerator) -> Unit = {},
         onProgress: (Float) -> Unit
     ): List<RawFrameData> {
         val scale = min(1f, MAX_ANALYSIS_DIM.toFloat() / max(metadata.uprightWidth, metadata.uprightHeight).toFloat())
         val analysisW = ((metadata.uprightWidth * scale).toInt() / 4 * 4).coerceAtLeast(128)
         val analysisH = ((metadata.uprightHeight * scale).toInt() / 4 * 4).coerceAtLeast(128)
 
-        val nlfExtractor = Nlf3dPoseExtractor.create(context)
-        val plateDetector = BarbellPlateDetector.create(context)
+        val nlfExtractor = Nlf3dPoseExtractor.create(context, poseTier, accelerator)
+        onAcceleratorActive(nlfExtractor.poseAccelerator)
+        val plateDetector = BarbellPlateDetector.create(context, accelerator)
 
         try {
-            // Pass 1A: Collect per-frame person detections to lock a full-set envelope bounding box
+            // Pass 1A (~3 fps sparse sampling): fast YOLOX-tiny person detection to lock full-set envelope
+            val pass1Ts = ArrayList<Long>()
             val pass1Detections = mutableListOf<List<NlfPinholeMath.DetectionBox>>()
             decodeSampledFrames(
                 context = context,
@@ -96,24 +104,26 @@ object PoseFrameExtractor {
                 metadata = metadata,
                 analysisW = analysisW,
                 analysisH = analysisH,
+                minIntervalUs = PASS1A_INTERVAL_US,
                 onFrame = { tsUs, bitmap ->
+                    pass1Ts += tsUs
                     pass1Detections += nlfExtractor.detectPersons(bitmap)
                     if (metadata.durationUs > 0L) {
                         val frac = (tsUs.toFloat() / metadata.durationUs.toFloat()).coerceIn(0f, 1f)
-                        onProgress(frac * 0.18f)
+                        onProgress(frac * 0.12f)
                     }
                 }
             )
 
-            val lockedBoxes = NlfPinholeMath.buildLockedEnvelopeBoxes(
+            val envelopePlan = NlfPinholeMath.buildSparseEnvelopePlan(
+                timestampsUs = pass1Ts.toLongArray(),
                 frameDetections = pass1Detections,
                 imageWidth = analysisW,
                 imageHeight = analysisH
             )
 
-            // Pass 1B: Run NLF-L 3D pose inside the locked envelope + RF-DETR near-plate barbell detector
-            val results = ArrayList<RawFrameData>(pass1Detections.size)
-            var frameIndex = 0
+            // Pass 1B (full ~22 fps): selected 3D pose model (NLF-S or NLF-L) + full-frame RF-DETR plate detector
+            val results = ArrayList<RawFrameData>()
             var previousVisualBar: Point2D? = null
             plateDetector?.resetTracker()
 
@@ -123,8 +133,9 @@ object PoseFrameExtractor {
                 metadata = metadata,
                 analysisW = analysisW,
                 analysisH = analysisH,
+                minIntervalUs = MIN_ANALYSIS_INTERVAL_US,
                 onFrame = { tsUs, bitmap ->
-                    val cropBox = lockedBoxes.getOrNull(frameIndex)
+                    val cropBox = envelopePlan.boxForTimestamp(tsUs)
                     val nlfOut = if (cropBox != null) {
                         nlfExtractor.estimatePose3D(bitmap, cropBox)
                     } else null
@@ -132,7 +143,7 @@ object PoseFrameExtractor {
                     // Primary barbell tracker: dedicated RF-DETR near-plate detector (works in AUTO too!)
                     val plateDet = plateDetector?.detectPlate(bitmap)
                     var barPoint: Point2D? = plateDet?.center
-                    var barConf = plateDet?.score ?: 0f
+                    val barConf = plateDet?.score ?: 0f
 
                     // Fallback local visual refinement if plate detector stayed silent & lift is known
                     if (barPoint == null && selectedLift != LiftType.AUTO && nlfOut != null) {
@@ -151,11 +162,10 @@ object PoseFrameExtractor {
                         pose3d = nlfOut?.pose3d,
                         barConfidence = barConf
                     )
-                    frameIndex++
 
                     if (metadata.durationUs > 0L) {
                         val frac = (tsUs.toFloat() / metadata.durationUs.toFloat()).coerceIn(0f, 1f)
-                        onProgress(0.18f + frac * 0.82f)
+                        onProgress(0.12f + frac * 0.88f)
                     }
                 }
             )
@@ -179,6 +189,7 @@ object PoseFrameExtractor {
         metadata: VideoMetadata,
         analysisW: Int,
         analysisH: Int,
+        minIntervalUs: Long,
         onFrame: (timestampUs: Long, bitmap: Bitmap) -> Unit
     ) {
         val extractor = MediaExtractor()
@@ -243,7 +254,7 @@ object PoseFrameExtractor {
                         val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val tsUs = bufferInfo.presentationTimeUs
                         val shouldAnalyze = bufferInfo.size > 0 &&
-                            (lastAnalyzedTs < 0L || (tsUs - lastAnalyzedTs) >= MIN_ANALYSIS_INTERVAL_US)
+                            (lastAnalyzedTs < 0L || (tsUs - lastAnalyzedTs) >= minIntervalUs)
 
                         decoder.releaseOutputBuffer(outIdx, shouldAnalyze)
 
