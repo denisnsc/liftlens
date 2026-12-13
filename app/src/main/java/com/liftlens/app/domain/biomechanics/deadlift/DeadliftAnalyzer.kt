@@ -9,6 +9,7 @@ import com.liftlens.app.domain.biomechanics.common.FrameAngles
 import com.liftlens.app.domain.biomechanics.common.RepCommonStats
 import com.liftlens.app.domain.localization.TextProvider
 import com.liftlens.app.domain.model.BodySide
+import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
 import com.liftlens.app.domain.model.PoseLandmarks3D
@@ -56,7 +57,8 @@ object DeadliftAnalyzer {
         poses: List<PoseLandmarks?>,
         activeSide: BodySide,
         aspectRatio: Float,
-        poses3d: List<PoseLandmarks3D?> = emptyList()
+        poses3d: List<PoseLandmarks3D?> = emptyList(),
+        useDedicatedPlateDetector: Boolean = false
     ): Boolean {
         val startPose3d = poses3d.getOrNull(seg.startIdx)
         val turnPose3d = poses3d.getOrNull(seg.turnaroundIdx)
@@ -72,6 +74,16 @@ object DeadliftAnalyzer {
             if (startBack3d > 68f) return false
             // Lifter's shoulders must actually rise materially from setup to lockout (>= 12 cm)
             if ((s3.yMm - topS3.yMm) < 120f) return false
+            // When tracking bar via wrists (no dedicated plate detector), reject post-set empty-handed
+            // stand-ups (e.g. unfastening a lever belt / reaching for camera) where hands rise high above hips.
+            if (!useDedicatedPlateDetector) {
+                val topW3 = turnPose3d.let { Geometry3DUtils.pickReliable(it.leftWrist, it.rightWrist, maxUncMm = 280f) }
+                if (topW3 != null) {
+                    val torsoMm = Geometry3DUtils.distanceMm(topS3, topH3).coerceAtLeast(250f)
+                    val wristAboveHipMm = topH3.yMm - topW3.yMm
+                    if (wristAboveHipMm > torsoMm * 0.28f) return false
+                }
+            }
             return true
         }
         val startPose = poses[seg.startIdx] ?: return true
@@ -80,6 +92,20 @@ object DeadliftAnalyzer {
         if (s != null && h != null) {
             val startBack = GeometryUtils.angleFromHorizontalDeg(h, s, aspectRatio)
             if (startBack > 68f) return false
+        }
+        if (!useDedicatedPlateDetector) {
+            val turnPose = poses[seg.turnaroundIdx]
+            val ts = turnPose?.shoulder(activeSide) ?: turnPose?.leftShoulder ?: turnPose?.rightShoulder
+            val th = turnPose?.hip(activeSide) ?: turnPose?.leftHip ?: turnPose?.rightHip
+            val tw = when {
+                turnPose?.leftWrist != null && turnPose.rightWrist != null ->
+                    Point2D((turnPose.leftWrist.x + turnPose.rightWrist.x) * 0.5f, (turnPose.leftWrist.y + turnPose.rightWrist.y) * 0.5f)
+                else -> turnPose?.wrist(activeSide) ?: turnPose?.leftWrist ?: turnPose?.rightWrist
+            }
+            if (ts != null && th != null && tw != null) {
+                val torsoNorm = GeometryUtils.distanceNormY(ts, th, aspectRatio).coerceAtLeast(0.08f)
+                if ((th.y - tw.y) > torsoNorm * 0.28f) return false
+            }
         }
         return true
     }
@@ -94,13 +120,8 @@ object DeadliftAnalyzer {
             val sh3 = Geometry3DUtils.pickReliable(pose3d.leftShoulder, pose3d.rightShoulder)
             val hip3 = Geometry3DUtils.pickReliable(pose3d.leftHip, pose3d.rightHip)
             val back3d = if (hip3 != null && sh3 != null) Geometry3DUtils.angleFromHorizontal3DDeg(hip3, sh3) else null
-            val sSide = Geometry3DUtils.sideOrFallback(pose3d, side, { p, s -> p.shoulder(s) })
-            val hSide = Geometry3DUtils.sideOrFallback(pose3d, side, { p, s -> p.hip(s) })
-            val kSide = Geometry3DUtils.sideOrFallback(pose3d, side, { p, s -> p.knee(s) })
-            val hipAng3d = if (sSide != null && hSide != null && kSide != null) {
-                Geometry3DUtils.jointAngle3DDeg(sSide, hSide, kSide)
-            } else null
-            val knee3d = Geometry3DUtils.kneeAngle3DDeg(pose3d, side)
+            val hipAng3d = Geometry3DUtils.deadliftHipAngle3DDeg(pose3d, side)
+            val knee3d = Geometry3DUtils.deadliftKneeAngle3DDeg(pose3d, side)
             if (back3d != null || hipAng3d != null || knee3d != null) {
                 return FrameAngles(back3d, hipAng3d, knee3d)
             }
@@ -121,14 +142,17 @@ object DeadliftAnalyzer {
     internal fun evaluateRep(
         seg: RepSegmenter.RawRepSegment,
         poses: List<PoseLandmarks?>,
+        barPoints: List<Point2D?>,
         velSeries: SignalSmoothing.ValidatedSeries,
         activeSide: BodySide,
+        facingRight: Boolean,
         aspectRatio: Float,
         cmPerNormY: Float,
         common: RepCommonStats,
         strictIpf: Boolean,
         texts: TextProvider,
-        poses3d: List<PoseLandmarks3D?> = emptyList()
+        poses3d: List<PoseLandmarks3D?> = emptyList(),
+        cameraView: CameraView = CameraView.PROFILE
     ): RepMetrics {
         val issues = mutableListOf<String>()
         val highlights = mutableListOf<String>()
@@ -150,24 +174,27 @@ object DeadliftAnalyzer {
             else -> null
         }
 
-        val topLo = max(seg.startIdx, seg.turnaroundIdx - 3)
-        val topHi = min(seg.endIdx, seg.turnaroundIdx + 3)
+        val topLo = min(seg.pauseStartIdx, max(seg.startIdx, seg.turnaroundIdx - 3))
+        val topHi = max(seg.pauseEndIdx, min(seg.endIdx, seg.turnaroundIdx + 3))
         var maxLockoutHip = 0f
         var maxLockoutKnee = 0f
+        var maxLockoutBack = 0f
         for (i in topLo..topHi) {
             val p3 = poses3d.getOrNull(i)
             if (p3 != null) {
-                val s3 = Geometry3DUtils.sideOrFallback(p3, activeSide, { p, s -> p.shoulder(s) })
-                val h3 = Geometry3DUtils.sideOrFallback(p3, activeSide, { p, s -> p.hip(s) })
-                val k3 = Geometry3DUtils.sideOrFallback(p3, activeSide, { p, s -> p.knee(s) })
-                if (s3 != null && h3 != null && k3 != null) {
+                Geometry3DUtils.deadliftHipAngle3DDeg(p3, activeSide)?.let { hipAng ->
                     used3D = true
-                    val hipAng = Geometry3DUtils.jointAngle3DDeg(s3, h3, k3)
                     if (hipAng > maxLockoutHip) maxLockoutHip = hipAng
                 }
-                Geometry3DUtils.kneeAngle3DDeg(p3, activeSide)?.let { kneeAng ->
+                Geometry3DUtils.deadliftKneeAngle3DDeg(p3, activeSide)?.let { kneeAng ->
                     used3D = true
                     if (kneeAng > maxLockoutKnee) maxLockoutKnee = kneeAng
+                }
+                val sh3 = Geometry3DUtils.pickReliable(p3.leftShoulder, p3.rightShoulder)
+                val hp3 = Geometry3DUtils.pickReliable(p3.leftHip, p3.rightHip)
+                if (sh3 != null && hp3 != null) {
+                    val backAng = Geometry3DUtils.angleFromHorizontal3DDeg(hp3, sh3)
+                    if (backAng > maxLockoutBack) maxLockoutBack = backAng
                 }
                 continue
             }
@@ -183,6 +210,10 @@ object DeadliftAnalyzer {
             if (h != null && k != null && a != null) {
                 val kneeAng = GeometryUtils.jointAngleDeg(h, k, a, aspectRatio)
                 if (kneeAng > maxLockoutKnee) maxLockoutKnee = kneeAng
+            }
+            if (s != null && h != null) {
+                val backAng = GeometryUtils.angleFromHorizontalDeg(h, s, aspectRatio)
+                if (backAng > maxLockoutBack) maxLockoutBack = backAng
             }
         }
 
@@ -227,18 +258,38 @@ object DeadliftAnalyzer {
         }
 
         var verdict = Verdict.GOOD_LIFT
-        val lockoutHipCutoff = if (strictIpf) 166f else 160f
-        val lockoutKneeCutoff = if (strictIpf) 166f else 160f
+        // In straight-on FRONT view (especially wide-stance sumo deadlift), sagittal hip and knee
+        // flexion lie perpendicular to the image plane (pure monocular optical Z), introducing a
+        // ~15-20° systematic downward Z-depth floor on locked-out knees/hips. Use front-view
+        // depth-aware cutoffs alongside upright torso verification while preserving strict IPF
+        // cutoffs in PROFILE and OBLIQUE_3Q views where sagittal lockout is directly observable.
+        val isFrontView = cameraView == CameraView.FRONT
+        val lockoutHipCutoff = when {
+            isFrontView && strictIpf -> 150f
+            isFrontView -> 144f
+            strictIpf -> 166f
+            else -> 160f
+        }
+        val lockoutKneeCutoff = when {
+            isFrontView && strictIpf -> 144f
+            isFrontView -> 138f
+            strictIpf -> 166f
+            else -> 160f
+        }
 
-        if (maxLockoutHip in 1f..lockoutHipCutoff) {
+        val incompleteHip = (maxLockoutHip >= 1f && maxLockoutHip < lockoutHipCutoff) ||
+            (isFrontView && maxLockoutBack in 1f..66f)
+        val softKnees = maxLockoutKnee >= 1f && maxLockoutKnee < lockoutKneeCutoff
+
+        if (incompleteHip) {
             verdict = Verdict.NO_LIFT
             issues += texts.get("fb_deadlift_incomplete_hip", maxLockoutHip.toInt())
         }
-        if (maxLockoutKnee in 1f..lockoutKneeCutoff) {
+        if (softKnees) {
             verdict = Verdict.NO_LIFT
             issues += texts.get("fb_deadlift_soft_knees", maxLockoutKnee.toInt())
         }
-        if (maxLockoutHip >= lockoutHipCutoff && maxLockoutKnee >= lockoutKneeCutoff) {
+        if (!incompleteHip && !softKnees && maxLockoutHip >= lockoutHipCutoff && maxLockoutKnee >= lockoutKneeCutoff) {
             highlights += texts.get("fb_deadlift_clean_lockout", maxLockoutHip.toInt(), maxLockoutKnee.toInt())
         }
         if (hitchingDetected) {
@@ -249,9 +300,50 @@ object DeadliftAnalyzer {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
             issues += texts.get("fb_deadlift_hips_early")
         }
-        if (common.maxFwdCm > 7.5f) {
+
+        // Measure forward bar drift off the shins specifically during the concentric pull
+        // (start -> lockout onset), not during eccentric lowering/dropping or handheld camera pan.
+        // Cross-check against reliably visible planted ankles (uncMm <= 120 mm) so handheld camera
+        // panning during the pull never fabricates fake forward bar drift.
+        val pullEndIdx = seg.pauseStartIdx.coerceIn(seg.startIdx, seg.endIdx)
+        val pullStartBar = barPoints.getOrNull(seg.startIdx) ?: barPoints.getOrNull(seg.turnaroundIdx)
+        val pullMaxFwdCm = if (pullStartBar != null) {
+            fun reliableAnkleX(idx: Int): Float? {
+                val p = poses.getOrNull(idx) ?: return null
+                val p3 = poses3d.getOrNull(idx)
+                val lOk = p.leftAnkle != null && (p3 == null || p3.leftAnkle?.isReliable(120f) == true)
+                val rOk = p.rightAnkle != null && (p3 == null || p3.rightAnkle?.isReliable(120f) == true)
+                return when {
+                    lOk && rOk -> (p.leftAnkle!!.x + p.rightAnkle!!.x) * 0.5f
+                    else -> null
+                }
+            }
+            val baseAnkles = (seg.startIdx..min(pullEndIdx, seg.startIdx + 3)).mapNotNull { reliableAnkleX(it) }.sorted()
+            val refAnkleX = if (baseAnkles.isNotEmpty()) baseAnkles[baseAnkles.size / 2] else null
+
+            var rawPullFwd = 0f
+            var relPullFwd = 0f
+            var relSamples = 0
+            for (i in seg.startIdx..pullEndIdx) {
+                val pt = barPoints.getOrNull(i) ?: continue
+                val rawCm = GeometryUtils.signedForwardDriftNormY(pt.x, pullStartBar.x, facingRight, aspectRatio) * cmPerNormY
+                if (rawCm > rawPullFwd) rawPullFwd = rawCm
+                val ax = reliableAnkleX(i)
+                if (refAnkleX != null && ax != null) {
+                    relSamples++
+                    val stabX = pt.x - (ax - refAnkleX)
+                    val relCm = GeometryUtils.signedForwardDriftNormY(stabX, pullStartBar.x, facingRight, aspectRatio) * cmPerNormY
+                    if (relCm > relPullFwd) relPullFwd = relCm
+                }
+            }
+            if (relSamples >= 4) min(rawPullFwd, relPullFwd) else rawPullFwd
+        } else {
+            common.maxFwdCm
+        }
+
+        if (pullMaxFwdCm > 7.5f) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-            issues += texts.get("fb_deadlift_bar_drift", BiomechanicsCommon.fmt1(common.maxFwdCm))
+            issues += texts.get("fb_deadlift_bar_drift", BiomechanicsCommon.fmt1(pullMaxFwdCm))
         } else if (common.totalDriftCm in 0.1f..6.5f) {
             highlights += texts.get("fb_deadlift_tight_bar", BiomechanicsCommon.fmt1(common.totalDriftCm))
         }

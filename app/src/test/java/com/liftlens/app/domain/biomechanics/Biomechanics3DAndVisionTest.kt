@@ -546,4 +546,329 @@ class Biomechanics3DAndVisionTest {
         assertTrue("Occluded 3D ankles must not trigger 2D fallback foot warning: ${occludedRes.reps[0].issues}",
             occludedRes.reps[0].issues.none { it.contains("Foot", ignoreCase = true) })
     }
+
+    @Test
+    fun deadlift3DSagittalLockoutIgnoresShoulderVTaperAndLaybackWhileCatchingRealIncompleteLockout() {
+        // Side-view conventional deadlift facing +X with realistic 18 cm coronal shoulder V-taper
+        // (left/right shoulders ±190 mm laterally vs hips ±90 mm) and long bent-over setup (70% of frames).
+        fun runConvDeadlift(lockoutTorsoFwdMm: Float): com.liftlens.app.domain.model.SetAnalysisResult {
+            val dtUs = 50_000L
+            val frames = mutableListOf<RawFrameData>()
+            var idx = 0
+
+            fun addFrame(progress: Float) {
+                // progress=0: bent over gripping bar near floor; progress=1: top lockout
+                val shX = 280f * (1f - progress) + lockoutTorsoFwdMm * progress
+                val shY = -280f - 450f * progress
+                val hpX = -260f * (1f - progress) - 165f * progress
+                val hpY = -120f - 100f * progress
+                val knX = -60f * (1f - progress) - 160f * progress
+                val knY = 170f
+                val anX = -175f
+                val anY = 565f
+                val wrX = -110f // barbell stays vertically over midfoot, hanging below shoulders
+                val wrY = shY + 520f
+
+                // Facing +X => left is far (+Z = 2400 + offset), right is near (-Z = 2400 - offset)
+                val zMid = 2400f
+                val pose3d = PoseLandmarks3D(
+                    leftShoulder = Point3D(shX, shY, zMid + 195f, 45f),
+                    rightShoulder = Point3D(shX, shY, zMid - 195f, 45f),
+                    leftHip = Point3D(hpX, hpY, zMid + 85f, 35f),
+                    rightHip = Point3D(hpX, hpY, zMid - 85f, 35f),
+                    leftKnee = Point3D(knX, knY, zMid + 105f, 55f),
+                    rightKnee = Point3D(knX, knY, zMid - 105f, 55f),
+                    leftAnkle = Point3D(anX, anY, zMid + 95f, 60f),
+                    rightAnkle = Point3D(anX, anY, zMid - 95f, 60f),
+                    leftWrist = Point3D(wrX, wrY, zMid + 210f, 65f),
+                    rightWrist = Point3D(wrX, wrY, zMid - 210f, 65f)
+                )
+                fun to2(p: Point3D): Point2D = Point2D(
+                    x = (0.5f + p.xMm / 1400f).coerceIn(0.05f, 0.95f),
+                    y = (0.55f + p.yMm / 1800f).coerceIn(0.05f, 0.95f),
+                    confidence = 0.95f
+                )
+                val pose2d = PoseLandmarks(
+                    nose = Point2D(to2(pose3d.rightShoulder!!).x + 0.06f, to2(pose3d.rightShoulder!!).y - 0.05f),
+                    leftShoulder = to2(pose3d.leftShoulder!!), rightShoulder = to2(pose3d.rightShoulder!!),
+                    leftHip = to2(pose3d.leftHip!!), rightHip = to2(pose3d.rightHip!!),
+                    leftKnee = to2(pose3d.leftKnee!!), rightKnee = to2(pose3d.rightKnee!!),
+                    leftAnkle = to2(pose3d.leftAnkle!!), rightAnkle = to2(pose3d.rightAnkle!!),
+                    leftWrist = to2(pose3d.leftWrist!!), rightWrist = to2(pose3d.rightWrist!!)
+                )
+                frames += RawFrameData(timestampUs = idx++ * dtUs, pose = pose2d, pose3d = pose3d)
+            }
+
+            // Long bent-over setup (60 frames = 3s) so median torso is bent > 55° (must still AUTO-classify DEADLIFT!)
+            repeat(60) { addFrame(0f) }
+            for (k in 1..20) addFrame(k / 20f)
+            repeat(12) { addFrame(1f) }
+            for (k in 1..18) addFrame(1f - k / 18f)
+            repeat(10) { addFrame(0f) }
+
+            return PowerliftingAnalyzer.analyze(
+                rawFrames = frames,
+                videoWidth = 544,
+                videoHeight = 960,
+                config = AnalysisConfig(selectedLift = LiftType.AUTO, strictIpfJudgeMode = true)
+            )
+        }
+
+        // 1. Clean lockout with shoulders 40 mm behind hip (layback) + 195 mm coronal shoulder width:
+        //    raw 3D angle would be ~158°, but sagittal 3D angle must be 180° -> GOOD_LIFT!
+        val cleanRes = runConvDeadlift(lockoutTorsoFwdMm = -205f)
+        assertEquals("Long bent-over deadlift setup must AUTO-classify as DEADLIFT, not BENCH", LiftType.DEADLIFT, cleanRes.detectedLift)
+        assertEquals(1, cleanRes.reps.size)
+        assertEquals(Verdict.GOOD_LIFT, cleanRes.reps[0].verdict)
+        assertTrue("Clean sagittal lockout must reach >= 175°, got ${cleanRes.reps[0].lockoutHipAngleDeg}",
+            (cleanRes.reps[0].lockoutHipAngleDeg ?: 0f) >= 175f)
+
+        // 2. Genuine incomplete hip lockout (shoulders still 230 mm forward of hips -> ~153° sagittal):
+        //    must still be caught as NO_LIFT!
+        val softRes = runConvDeadlift(lockoutTorsoFwdMm = 65f)
+        assertEquals(1, softRes.reps.size)
+        assertEquals(Verdict.NO_LIFT, softRes.reps[0].verdict)
+        assertTrue("Incomplete hip lockout should be < 164°, got ${softRes.reps[0].lockoutHipAngleDeg}",
+            (softRes.reps[0].lockoutHipAngleDeg ?: 999f) < 164f)
+    }
+
+    @Test
+    fun sumoFrontDeadliftPassesCleanLockoutAndRejectsPostSetBeltUnfasteningPhantomRep() {
+        val dtUs = 50_000L
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+
+        fun addSumoFrame(progress: Float, beltUnfasten: Boolean = false) {
+            // At setup (progress=0): torso hinges forward (~48° to floor); at lockout (progress=1): upright!
+            val shY = -50f - 240f * progress
+            val hpY = 260f - 45f * progress
+            val knY = 520f
+            val anY = 900f
+            // Wide sumo abduction (±150mm knees, ±230mm ankles) + typical front-view Z bias at lockout
+            val shZ = 2120f + 450f * progress
+            val hpZ = 2470f
+            val knZ = 2310f
+            val anZ = 2250f
+            // During real pull, wrists hang near hip height; when unfastening belt, wrists rise 24 cm above hips!
+            val wrY = if (beltUnfasten) hpY - 240f * progress else 580f - 390f * progress
+
+            val pose3d = PoseLandmarks3D(
+                leftShoulder = Point3D(165f, shY, shZ, 35f), rightShoulder = Point3D(-165f, shY, shZ, 35f),
+                leftHip = Point3D(65f, hpY, hpZ, 30f), rightHip = Point3D(-65f, hpY, hpZ, 30f),
+                leftKnee = Point3D(220f, knY, knZ, 45f), rightKnee = Point3D(-220f, knY, knZ, 45f),
+                leftAnkle = Point3D(330f, anY, anZ, 65f), rightAnkle = Point3D(-330f, anY, anZ, 65f),
+                leftWrist = Point3D(120f, wrY, 2320f, 55f), rightWrist = Point3D(-120f, wrY, 2320f, 55f)
+            )
+            fun to2(p: Point3D): Point2D = Point2D(
+                x = (0.5f + p.xMm / 1400f).coerceIn(0.05f, 0.95f),
+                y = (0.50f + p.yMm / 1800f).coerceIn(0.05f, 0.95f),
+                confidence = 0.95f
+            )
+            val pose2d = PoseLandmarks(
+                nose = Point2D(0.50f, to2(pose3d.leftShoulder!!).y - 0.08f),
+                leftShoulder = to2(pose3d.leftShoulder!!), rightShoulder = to2(pose3d.rightShoulder!!),
+                leftHip = to2(pose3d.leftHip!!), rightHip = to2(pose3d.rightHip!!),
+                leftKnee = to2(pose3d.leftKnee!!), rightKnee = to2(pose3d.rightKnee!!),
+                leftAnkle = to2(pose3d.leftAnkle!!), rightAnkle = to2(pose3d.rightAnkle!!),
+                leftWrist = to2(pose3d.leftWrist!!), rightWrist = to2(pose3d.rightWrist!!)
+            )
+            frames += RawFrameData(timestampUs = idx++ * dtUs, pose = pose2d, pose3d = pose3d)
+        }
+
+        // 1 real sumo rep
+        repeat(10) { addSumoFrame(0f) }
+        for (k in 1..20) addSumoFrame(k / 20f)
+        repeat(12) { addSumoFrame(1f) }
+        for (k in 1..18) addSumoFrame(1f - k / 18f)
+        repeat(10) { addSumoFrame(0f) }
+
+        // Post-set empty-handed stand-up to unfasten belt (bar never returns to floor, hands rise high above hips)
+        for (k in 1..18) addSumoFrame(k / 18f, beltUnfasten = true)
+        repeat(10) { addSumoFrame(1f, beltUnfasten = true) }
+
+        val res = PowerliftingAnalyzer.analyze(
+            rawFrames = frames,
+            videoWidth = 960,
+            videoHeight = 880,
+            config = AnalysisConfig(selectedLift = LiftType.AUTO, strictIpfJudgeMode = true)
+        )
+        assertEquals(LiftType.DEADLIFT, res.detectedLift)
+        assertEquals(com.liftlens.app.domain.model.CameraView.FRONT, res.cameraView)
+        assertEquals("Belt-unfastening stand-up must NOT create a phantom 2nd rep", 1, res.reps.size)
+        assertEquals("Clean front-view sumo lockout must pass", Verdict.GOOD_LIFT, res.reps[0].verdict)
+    }
+
+    @Test
+    fun sideObliqueBenchPreservesDiagonalBarbellAndDenoisesMonocularElbowZNoise() {
+        val dtUs = 50_000L
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+
+        fun addObliqueBenchFrame(progress: Float, sporadicPlate: Boolean = false) {
+            // Side-oblique bench (head on right, feet on left, medianShRatio ~ 0.37 => OBLIQUE_3Q):
+            // Near (left) wrist moves y=0.25 -> 0.45, far (right) wrist sits lower y=0.39 -> 0.43 (diagonal bar!).
+            // At lockout (progress=0), near arm is straight in XY (177°) with -68 mm monocular Z-noise (unc=110 mm).
+            val lwY = 0.255f + 0.195f * progress
+            val leY = 0.405f + 0.165f * progress
+            val lwX = 0.570f + 0.025f * progress
+            val leX = 0.558f + 0.020f * progress
+            val rwY = 0.395f + 0.035f * progress
+            val reY = 0.495f + 0.010f * progress
+
+            val lSh3 = Point3D(112f, 120f, 2264f, 74f)
+            val lEl3 = Point3D(
+                129f + 60f * progress,
+                -158f + 270f * progress,
+                2166f - 120f * progress, // -68mm Z-bow at lockout (progress=0), vertical forearm at chest!
+                110f
+            )
+            val lWr3 = Point3D(165f + 35f * progress, -420f + 350f * progress, 2202f - 140f * progress, 96f)
+            val rSh3 = Point3D(-79f, 130f, 2529f, 90f)
+            val rEl3 = Point3D(-264f, -5f + 60f * progress, 2636f, 140f)
+            val rWr3 = Point3D(-283f, -210f + 90f * progress, 2578f, 140f)
+
+            val pose2d = PoseLandmarks(
+                nose = Point2D(0.58f, 0.57f),
+                leftShoulder = Point2D(0.547f, 0.567f, 0.92f),
+                rightShoulder = Point2D(0.469f, 0.565f, 0.85f),
+                leftElbow = Point2D(leX, leY, 0.88f),
+                rightElbow = Point2D(0.403f, reY, 0.80f),
+                leftWrist = Point2D(lwX, lwY, 0.90f),
+                rightWrist = Point2D(0.394f, rwY, 0.80f),
+                leftHip = Point2D(0.320f, 0.570f, 0.94f),
+                rightHip = Point2D(0.295f, 0.566f, 0.92f),
+                leftKnee = Point2D(0.180f, 0.570f, 0.94f),
+                rightKnee = Point2D(0.090f, 0.630f, 0.90f),
+                leftAnkle = Point2D(0.210f, 0.860f, 0.93f),
+                rightAnkle = Point2D(0.125f, 0.865f, 0.90f)
+            )
+            val pose3d = PoseLandmarks3D(
+                leftShoulder = lSh3, rightShoulder = rSh3,
+                leftElbow = lEl3, rightElbow = rEl3,
+                leftWrist = lWr3, rightWrist = rWr3,
+                leftHip = Point3D(-350f, 112f, 1933f, 75f), rightHip = Point3D(-429f, 113f, 2036f, 80f),
+                leftKnee = Point3D(-630f, 115f, 1940f, 75f), rightKnee = Point3D(-790f, 220f, 2040f, 80f),
+                leftAnkle = Point3D(-570f, 590f, 1940f, 80f), rightAnkle = Point3D(-720f, 600f, 2040f, 85f)
+            )
+            // Inject occasional sporadic RF-DETR plate detection at the outer near plate (x=0.72)
+            val platePt = if (sporadicPlate) Point2D(0.72f, lwY - 0.04f, 0.82f) else null
+            frames += RawFrameData(
+                timestampUs = idx++ * dtUs,
+                pose = pose2d,
+                refinedBarPoint = platePt,
+                pose3d = pose3d,
+                barConfidence = if (sporadicPlate) 0.82f else 0f
+            )
+        }
+
+        repeat(12) { addObliqueBenchFrame(0f) }
+        for (k in 1..20) addObliqueBenchFrame(k / 20f, sporadicPlate = (k == 18))
+        repeat(12) { addObliqueBenchFrame(1f, sporadicPlate = (it == 5)) } // 0.60s pause
+        for (k in 1..20) addObliqueBenchFrame(1f - k / 20f)
+        repeat(12) { addObliqueBenchFrame(0f) }
+
+        val res = PowerliftingAnalyzer.analyze(
+            rawFrames = frames,
+            videoWidth = 960,
+            videoHeight = 720,
+            config = AnalysisConfig(selectedLift = LiftType.AUTO, strictIpfJudgeMode = true)
+        )
+        assertEquals(LiftType.BENCH, res.detectedLift)
+        assertEquals(com.liftlens.app.domain.model.CameraView.OBLIQUE_3Q, res.cameraView)
+        assertEquals(1, res.reps.size)
+        val rep = res.reps[0]
+        assertEquals("Clean oblique bench lockout + pause must pass", Verdict.GOOD_LIFT, rep.verdict)
+        assertTrue("Denoised elbow lockout should be >= 170°, got ${rep.lockoutElbowAngleDeg}",
+            (rep.lockoutElbowAngleDeg ?: 0f) >= 170f)
+        assertTrue("Sporadic plate detection must not teleport bar drift, got ${rep.totalHorizontalDriftCm} cm",
+            rep.totalHorizontalDriftCm < 12f)
+        // Bar anchor at lockout must track near leftWrist (~0.57), NOT float over torso centroid (~0.40)!
+        val lockoutBarX = requireNotNull(res.frames[5].barPoint?.x)
+        assertTrue("Bar X ($lockoutBarX) must stay near active wrist (~0.57), not float over belly",
+            lockoutBarX in 0.53f..0.62f)
+    }
+
+    @Test
+    fun portraitObliqueDeadliftRetainsOuterForegroundPlateAtLockoutAndIgnoresCameraPanDrift() {
+        // Reproduces 9:16 portrait 3/4 deadlift where foreground 20 kg plate sits 0.21 normX outside
+        // the lifter's upright torso bbox at lockout (which old hardcoded +0.18f deleted, causing 0 reps)
+        // and the handheld camera pans gently left during the lockout hold & eccentric.
+        val dtUs = 50_000L
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+
+        fun addFrame(progress: Float, cameraPanX: Float = 0f) {
+            val shX = (-240f * (1f - progress) + 30f * progress)
+            val shY = -280f - 440f * progress
+            val hpX = 240f * (1f - progress) + 0f * progress
+            val hpY = -120f - 90f * progress
+            val knX = 80f * (1f - progress) - 10f * progress
+            val knY = 170f
+            val anX = 10f
+            val anY = 560f
+            val wrX = -40f
+            val wrY = shY + 510f
+
+            // Facing -X (left) => right is far (+Z), left is near (-Z)
+            val zMid = 2400f
+            val pose3d = PoseLandmarks3D(
+                leftShoulder = Point3D(shX, shY, zMid - 180f, 45f),
+                rightShoulder = Point3D(shX + 70f, shY, zMid + 180f, 45f),
+                leftHip = Point3D(hpX, hpY, zMid - 85f, 35f),
+                rightHip = Point3D(hpX + 40f, hpY, zMid + 85f, 35f),
+                leftKnee = Point3D(knX, knY, zMid - 95f, 50f),
+                rightKnee = Point3D(knX + 35f, knY, zMid + 95f, 50f),
+                leftAnkle = Point3D(anX, anY, zMid - 90f, 55f),
+                rightAnkle = Point3D(anX + 35f, anY, zMid + 90f, 55f),
+                leftWrist = Point3D(wrX, wrY, zMid - 190f, 65f),
+                rightWrist = Point3D(wrX + 40f, wrY, zMid + 190f, 65f)
+            )
+            // Portrait 544x960: upright body spans x in [0.43, 0.58], foreground plate sits at x=0.79 (+0.21 past bodyMaxX!)
+            fun to2(p: Point3D): Point2D = Point2D(
+                x = (0.50f + p.xMm / 1500f - cameraPanX).coerceIn(0.05f, 0.95f),
+                y = (0.55f + p.yMm / 1900f).coerceIn(0.05f, 0.95f),
+                confidence = 0.95f
+            )
+            val pose2d = PoseLandmarks(
+                nose = Point2D(to2(pose3d.leftShoulder!!).x - 0.05f, to2(pose3d.leftShoulder!!).y - 0.05f),
+                leftShoulder = to2(pose3d.leftShoulder!!), rightShoulder = to2(pose3d.rightShoulder!!),
+                leftHip = to2(pose3d.leftHip!!), rightHip = to2(pose3d.rightHip!!),
+                leftKnee = to2(pose3d.leftKnee!!), rightKnee = to2(pose3d.rightKnee!!),
+                leftAnkle = to2(pose3d.leftAnkle!!), rightAnkle = to2(pose3d.rightAnkle!!),
+                leftWrist = to2(pose3d.leftWrist!!), rightWrist = to2(pose3d.rightWrist!!)
+            )
+            val plateY = 0.70f - 0.20f * progress
+            val plateX = (0.79f - cameraPanX).coerceIn(0.05f, 0.95f)
+            frames += RawFrameData(
+                timestampUs = idx++ * dtUs,
+                pose = pose2d,
+                refinedBarPoint = Point2D(plateX, plateY, 0.88f),
+                pose3d = pose3d,
+                barConfidence = 0.88f
+            )
+        }
+
+        repeat(20) { addFrame(0f) }
+        for (k in 1..20) addFrame(k / 20f, cameraPanX = 0.02f * (k / 20f))
+        // Hold upright lockout for 2.0s (40 frames) while handheld camera pans 0.075 normX (~13 cm!)
+        for (k in 1..40) addFrame(1f, cameraPanX = 0.02f + 0.055f * (k / 40f))
+        for (k in 1..16) addFrame(1f - k / 16f, cameraPanX = 0.075f)
+        repeat(12) { addFrame(0f, cameraPanX = 0.075f) }
+
+        val res = PowerliftingAnalyzer.analyze(
+            rawFrames = frames,
+            videoWidth = 544,
+            videoHeight = 960,
+            config = AnalysisConfig(selectedLift = LiftType.AUTO, strictIpfJudgeMode = true)
+        )
+        assertEquals(LiftType.DEADLIFT, res.detectedLift)
+        assertEquals("Outer foreground plate at lockout must not be gated out (0-rep bug)", 1, res.reps.size)
+        val rep = res.reps[0]
+        assertEquals("Clean portrait 3/4 deadlift with handheld camera pan must pass", Verdict.GOOD_LIFT, rep.verdict)
+        // Verify barPoint stayed continuously tracked throughout the upright lockout hold
+        val lockoutTracked = (rep.turnaroundFrameIdx - 5..rep.turnaroundFrameIdx + 5).count {
+            res.frames.getOrNull(it)?.barPoint != null
+        }
+        assertEquals("Lockout bar tracking must have zero gated dropouts", 11, lockoutTracked)
+    }
 }

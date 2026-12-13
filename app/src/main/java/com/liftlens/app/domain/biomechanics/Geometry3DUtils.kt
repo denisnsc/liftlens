@@ -5,9 +5,13 @@ import com.liftlens.app.domain.model.Point3D
 import com.liftlens.app.domain.model.PoseLandmarks
 import com.liftlens.app.domain.model.PoseLandmarks3D
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.asin
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sign
 import kotlin.math.sqrt
 
 /**
@@ -158,6 +162,160 @@ object Geometry3DUtils {
         }
         val other = if (side == BodySide.LEFT) BodySide.RIGHT else BodySide.LEFT
         return trySide(side) ?: trySide(other)
+    }
+
+    /**
+     * Horizontal lifter coordinate frame in camera XZ plane:
+     * - `(latX, 0, latZ)` points from lifter's right hip/shoulder to left hip/shoulder.
+     * - `(fwdX, 0, fwdZ) = lat x (0, -1, 0) = (latZ, 0, -latX)` points anteriorly (forward).
+     */
+    data class SagittalBasis(
+        val fwdX: Float,
+        val fwdZ: Float
+    )
+
+    fun sagittalBasis(
+        pose3d: PoseLandmarks3D,
+        maxUncMm: Float = MAX_RELIABLE_UNC_MM
+    ): SagittalBasis? {
+        val lh = pose3d.leftHip?.takeIf { it.isReliable(maxUncMm) }
+        val rh = pose3d.rightHip?.takeIf { it.isReliable(maxUncMm) }
+        val ls = pose3d.leftShoulder?.takeIf { it.isReliable(maxUncMm) }
+        val rs = pose3d.rightShoulder?.takeIf { it.isReliable(maxUncMm) }
+
+        var dx = 0f
+        var dz = 0f
+        var hasPair = false
+        if (lh != null && rh != null) {
+            dx += (lh.xMm - rh.xMm)
+            dz += (lh.zMm - rh.zMm)
+            hasPair = true
+        }
+        if (ls != null && rs != null) {
+            val weight = if (hasPair) 0.5f else 1f
+            dx += (ls.xMm - rs.xMm) * weight
+            dz += (ls.zMm - rs.zMm) * weight
+            hasPair = true
+        }
+        if (!hasPair) return null
+        val len = hypot(dx, dz)
+        if (len < 20f) return null
+        val latX = dx / len
+        val latZ = dz / len
+        // lat x (0, -1, 0) = (latZ, 0, -latX) points forward in camera space (+X right, +Y down, +Z away)
+        return SagittalBasis(fwdX = latZ, fwdZ = -latX)
+    }
+
+    /**
+     * Pure sagittal-plane 3D deadlift hip extension angle in degrees `[0, 180]`.
+     *
+     * Projecting torso (`hip -> shoulder`) and thigh (`hip -> knee`) onto the lifter's anatomical
+     * sagittal plane removes both the ~15-19° anatomical shoulder-vs-hip coronal V-taper (which
+     * caps raw 3D `shoulder-hip-knee` at ~158-161° even on a textbook conventional lockout) and
+     * the ~30-42° coronal hip abduction of wide-stance sumo deadlifts (which caps raw 3D at ~136°).
+     * Mild hyperextension / layback (hips thrust through, shoulders pulled back behind hips) is
+     * clamped to 180° instead of folding back below 180°.
+     */
+    fun deadliftHipAngle3DDeg(
+        pose3d: PoseLandmarks3D,
+        preferredSide: BodySide,
+        maxUncMm: Float = MAX_RELIABLE_UNC_MM
+    ): Float? {
+        val basis = sagittalBasis(pose3d, maxUncMm)
+        if (basis != null) {
+            val sh = pickReliable(pose3d.leftShoulder, pose3d.rightShoulder, maxUncMm)
+            val hp = pickReliable(pose3d.leftHip, pose3d.rightHip, maxUncMm)
+            val kn = pickReliable(pose3d.leftKnee, pose3d.rightKnee, maxUncMm)
+            if (sh != null && hp != null && kn != null) {
+                val ux = (sh.xMm - hp.xMm) * basis.fwdX + (sh.zMm - hp.zMm) * basis.fwdZ
+                val uy = -(sh.yMm - hp.yMm) // +up
+                val vx = (kn.xMm - hp.xMm) * basis.fwdX + (kn.zMm - hp.zMm) * basis.fwdZ
+                val vy = -(kn.yMm - hp.yMm) // +up
+                val mu = hypot(ux, uy)
+                val mv = hypot(vx, vy)
+                if (mu > 10f && mv > 10f) {
+                    val cosTheta = ((ux * vx + uy * vy) / (mu * mv)).coerceIn(-1f, 1f)
+                    val ang = (acos(cosTheta.toDouble()) * 180.0 / PI).toFloat()
+                    // Flexed deadlift: torso (+fwd, +up), thigh (+fwd, -up) => cross = ux*vy - uy*vx < 0.
+                    // Locked out / laid back: cross > 0 => full extension (180°).
+                    val cross = ux * vy - uy * vx
+                    return if (cross > 0f) 180f else ang
+                }
+            }
+        }
+        val sSide = sideOrFallback(pose3d, preferredSide, { p, s -> p.shoulder(s) }, maxUncMm)
+        val hSide = sideOrFallback(pose3d, preferredSide, { p, s -> p.hip(s) }, maxUncMm)
+        val kSide = sideOrFallback(pose3d, preferredSide, { p, s -> p.knee(s) }, maxUncMm)
+        return if (sSide != null && hSide != null && kSide != null) {
+            jointAngle3DDeg(sSide, hSide, kSide)
+        } else null
+    }
+
+    /**
+     * Pure sagittal-plane 3D deadlift knee extension angle in degrees `[0, 180]`.
+     * Removes coronal abduction / varus-valgus bias in wide-stance sumo deadlifts and clamps
+     * slight knee hyperextension to 180°.
+     */
+    fun deadliftKneeAngle3DDeg(
+        pose3d: PoseLandmarks3D,
+        preferredSide: BodySide,
+        maxUncMm: Float = MAX_RELIABLE_UNC_MM
+    ): Float? {
+        val basis = sagittalBasis(pose3d, maxUncMm)
+        if (basis != null) {
+            val hp = pickReliable(pose3d.leftHip, pose3d.rightHip, maxUncMm)
+            val kn = pickReliable(pose3d.leftKnee, pose3d.rightKnee, maxUncMm)
+            val an = pickReliable(pose3d.leftAnkle, pose3d.rightAnkle, maxUncMm)
+            if (hp != null && kn != null && an != null) {
+                val ux = (hp.xMm - kn.xMm) * basis.fwdX + (hp.zMm - kn.zMm) * basis.fwdZ
+                val uy = -(hp.yMm - kn.yMm) // +up
+                val vx = (an.xMm - kn.xMm) * basis.fwdX + (an.zMm - kn.zMm) * basis.fwdZ
+                val vy = -(an.yMm - kn.yMm) // +up
+                val mu = hypot(ux, uy)
+                val mv = hypot(vx, vy)
+                if (mu > 10f && mv > 10f) {
+                    val cosTheta = ((ux * vx + uy * vy) / (mu * mv)).coerceIn(-1f, 1f)
+                    val ang = (acos(cosTheta.toDouble()) * 180.0 / PI).toFloat()
+                    // Flexed knee: knee forward of hip & ankle => u=(-fwd, +up), v=(-fwd, -up) => cross > 0.
+                    // Fully locked / mild recurvatum: cross < 0 => 180°.
+                    val cross = ux * vy - uy * vx
+                    return if (cross < 0f) 180f else ang
+                }
+            }
+        }
+        return kneeAngle3DDeg(pose3d, preferredSide, maxUncMm)
+    }
+
+    /**
+     * Uncertainty-denoised 3D bench press elbow angle in degrees `[0, 180]`.
+     *
+     * Near full elbow lockout (180° boundary), monocular depth noise along the camera optical
+     * Z-axis (`dz` of 50-90 mm, well inside NLF's own calibrated `uncMm = 100-180 mm`) one-sidedly
+     * bends a straight 177° arm down to ~145-153°. Soft-thresholding ONLY the out-of-plane Z
+     * deflection of the elbow relative to the shoulder->wrist chord within the calibrated depth
+     * noise floor (`min(0.75 * elbow.uncMm, 95 mm)`) preserves genuine image-plane and large
+     * out-of-plane elbow flexion while eliminating false lockout failures on locked arms.
+     */
+    fun benchElbowAngle3DDeg(
+        shoulder: Point3D,
+        elbow: Point3D,
+        wrist: Point3D
+    ): Float {
+        if (elbow.uncMm <= 1f) return jointAngle3DDeg(shoulder, elbow, wrist)
+        val swx = wrist.xMm - shoulder.xMm
+        val swy = wrist.yMm - shoulder.yMm
+        val swz = wrist.zMm - shoulder.zMm
+        val swSq = swx * swx + swy * swy + swz * swz
+        if (swSq < 1e-3f) return jointAngle3DDeg(shoulder, elbow, wrist)
+
+        val t = (((elbow.xMm - shoulder.xMm) * swx +
+            (elbow.yMm - shoulder.yMm) * swy +
+            (elbow.zMm - shoulder.zMm) * swz) / swSq).coerceIn(0.15f, 0.85f)
+        val chordZ = shoulder.zMm + t * swz
+        val dz = elbow.zMm - chordZ
+        val margin = min(elbow.uncMm * 0.75f, 95f)
+        val dzClean = if (abs(dz) <= margin) 0f else sign(dz) * (abs(dz) - margin)
+        return jointAngle3DDeg(shoulder, elbow.copy(zMm = chordZ + dzClean), wrist)
     }
 
     /**

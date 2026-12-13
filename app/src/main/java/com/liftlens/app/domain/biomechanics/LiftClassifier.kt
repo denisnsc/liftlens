@@ -7,6 +7,7 @@ import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
 import com.liftlens.app.domain.model.PoseLandmarks3D
 import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * Classifies Squat vs Bench Press vs Deadlift, determines camera side, facing direction,
@@ -55,8 +56,8 @@ object LiftClassifier {
                 }
                 val torsoLen = GeometryUtils.distanceNormY(midSh, midHip, aspectRatio)
                 val shWidth = abs(ls.x - rs.x) * aspectRatio
-                if (torsoLen > 0.04f) {
-                    shoulderWidthRatios += shWidth / torsoLen
+                if (torsoLen > 0.04f || shWidth > 0.04f) {
+                    shoulderWidthRatios += shWidth / max(torsoLen, 0.05f)
                 }
             }
 
@@ -121,13 +122,21 @@ object LiftClassifier {
             if (torso3dAngles.size >= 5) {
                 torso3dAngles.sort()
                 val medianTorso3d = torso3dAngles[torso3dAngles.size / 2]
+                val medianWrist3d = if (wristBelowShoulder3d.size >= 5) {
+                    wristBelowShoulder3d.sort()
+                    wristBelowShoulder3d[wristBelowShoulder3d.size / 2]
+                } else null
+                // A deadlifter spending most of a short clip bent over in setup can have a
+                // horizontal torso (>= 55°), but their wrists hang well BELOW their shoulders
+                // gripping the floor bar (> 0.45 torso lengths), never above them like bench press.
+                if (medianWrist3d != null && medianWrist3d > 0.45f) {
+                    return LiftType.DEADLIFT
+                }
                 if (medianTorso3d >= 55f) {
                     return LiftType.BENCH
                 }
-                if (wristBelowShoulder3d.size >= 5) {
-                    wristBelowShoulder3d.sort()
-                    val medianWrist3d = wristBelowShoulder3d[wristBelowShoulder3d.size / 2]
-                    return if (medianWrist3d > 0.45f) LiftType.DEADLIFT else LiftType.SQUAT
+                if (medianWrist3d != null) {
+                    return LiftType.SQUAT
                 }
             }
         }
@@ -156,20 +165,19 @@ object LiftClassifier {
         if (torsoAngles.isEmpty()) return LiftType.SQUAT
 
         val medianTorsoFromVert = torsoAngles.sorted()[torsoAngles.size / 2]
-        if (medianTorsoFromVert >= 64f) {
-            return LiftType.BENCH
-        }
-
         val medianWristBelowShoulder = if (wristBelowShoulderNorm.isNotEmpty()) {
             wristBelowShoulderNorm.sorted()[wristBelowShoulderNorm.size / 2]
         } else {
             0f
         }
 
-        return if (medianWristBelowShoulder > 0.52f) {
-            LiftType.DEADLIFT
-        } else {
-            LiftType.SQUAT
+        if (medianWristBelowShoulder > 0.52f) {
+            return LiftType.DEADLIFT
         }
+        if (medianTorsoFromVert >= 64f) {
+            return LiftType.BENCH
+        }
+
+        return LiftType.SQUAT
     }
 }

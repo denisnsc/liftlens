@@ -699,7 +699,7 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                             return False
                         return math.hypot(w_pt[0] - e[0], w_pt[1] - e[1]) <= 0.32
 
-                    if camera_view == "PROFILE":
+                    if camera_view != "FRONT":
                         draw_full_body()
                         if valid_forearm(elbow, wrist):
                             ex, ey = elbow[0] * out_w, elbow[1] * out_h

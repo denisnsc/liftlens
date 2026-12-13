@@ -13,9 +13,9 @@ import kotlin.math.hypot
 
 /**
  * Bench Press video overlay:
- * - In PROFILE view: draws the full active-side anatomical skeleton (arm, torso, hip, leg, foot)
- *   with highlighted forearm and vertical forearm guide.
- * - In FRONT / 3/4 view: draws clean anatomical joints & segments on both sides —
+ * - In PROFILE and OBLIQUE_3Q (side-angle) views: draws the full active-side anatomical skeleton
+ *   (arm, torso, hip, leg, foot) with highlighted forearm and vertical forearm guide.
+ * - In FRONT (foot-end / head-end) view: draws clean anatomical joints & segments on both sides —
  *   highlighted forearms (elbow -> wrist) + level barbell span, and left/right leg joints
  *   (hip -> knee -> ankle) to inspect hip contact and foot stance without crossbars over the torso.
  */
@@ -37,7 +37,7 @@ internal object BenchOverlay {
             return hypot(w.x - e.x, w.y - e.y) <= 0.32f
         }
 
-        if (cameraView == CameraView.PROFILE) {
+        if (cameraView != CameraView.FRONT) {
             styles.drawFullBodySkeleton(canvas, pose, activeSide, frame.pose3d)
 
             val wristReliable = frame.pose3d?.wrist(activeSide)?.isReliable() ?: true
@@ -84,8 +84,12 @@ internal object BenchOverlay {
         val rw = pose.rightWrist
         val le = pose.leftElbow
         val re = pose.rightElbow
-        val leftOk = isValidForearm(le, lw)
-        val rightOk = isValidForearm(re, rw)
+        val leftReliable = frame.pose3d == null ||
+            (frame.pose3d.leftElbow?.isReliable() == true && frame.pose3d.leftWrist?.isReliable() == true)
+        val rightReliable = frame.pose3d == null ||
+            (frame.pose3d.rightElbow?.isReliable() == true && frame.pose3d.rightWrist?.isReliable() == true)
+        val leftOk = leftReliable && isValidForearm(le, lw)
+        val rightOk = rightReliable && isValidForearm(re, rw)
 
         // Shift anatomical radiocarpal wrists up onto the gripped steel barbell shaft so the horizontal
         // barbell span passes directly through the bar reticle & trajectory on the shaft itself.
@@ -144,7 +148,7 @@ internal object BenchOverlay {
         activeSide: BodySide,
         cameraView: CameraView
     ) {
-        if (cameraView == CameraView.PROFILE) {
+        if (cameraView != CameraView.FRONT) {
             val shoulder = pose.shoulder(activeSide) ?: pose.leftShoulder ?: pose.rightShoulder
             val elbow = pose.elbow(activeSide) ?: pose.leftElbow ?: pose.rightElbow
             val wrist = pose.wrist(activeSide) ?: pose.leftWrist ?: pose.rightWrist

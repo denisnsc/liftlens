@@ -16,6 +16,7 @@ import com.liftlens.app.domain.model.PoseLandmarks3D
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.Verdict
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -33,11 +34,13 @@ object BenchAnalyzer {
      */
     fun stabilizePoses(
         poses: List<PoseLandmarks?>,
-        isFrontOrOblique: Boolean
+        isFrontBench: Boolean
     ): List<PoseLandmarks?> {
         val lwXs = mutableListOf<Float>()
         val rwXs = mutableListOf<Float>()
         val barYs = mutableListOf<Float>()
+        val lwBarYs = mutableListOf<Float>()
+        val rwBarYs = mutableListOf<Float>()
         val lhXs = mutableListOf<Float>(); val lhYs = mutableListOf<Float>()
         val rhXs = mutableListOf<Float>(); val rhYs = mutableListOf<Float>()
         val lkXs = mutableListOf<Float>(); val lkYs = mutableListOf<Float>()
@@ -52,7 +55,7 @@ object BenchAnalyzer {
             val le = p.leftElbow
             val re = p.rightElbow
             val shY = listOfNotNull(p.leftShoulder?.y, p.rightShoulder?.y).minOrNull()
-            if (isFrontOrOblique) {
+            if (isFrontBench) {
                 if (lw != null && rw != null &&
                     (shY == null || (lw.y < shY - 0.01f && rw.y < shY - 0.01f)) &&
                     abs(lw.x - rw.x) >= 0.14f &&
@@ -65,10 +68,13 @@ object BenchAnalyzer {
                     barYs += (lw.y + rw.y) * 0.5f
                 }
             } else {
-                val w = lw ?: rw
-                val e = if (lw != null) le else re
-                if (w != null && (shY == null || w.y <= shY + 0.05f) && (e == null || w.y <= e.y + 0.025f)) {
-                    barYs += w.y
+                // In side / side-oblique views the barbell runs diagonally in perspective, so
+                // left and right wrists occupy different screen-Y ranges and must be bounded independently.
+                if (lw != null && (shY == null || lw.y <= shY + 0.05f) && (le == null || lw.y <= le.y + 0.025f)) {
+                    lwBarYs += lw.y
+                }
+                if (rw != null && (shY == null || rw.y <= shY + 0.05f) && (re == null || rw.y <= re.y + 0.025f)) {
+                    rwBarYs += rw.y
                 }
             }
             p.leftHip?.let { lhXs += it.x; lhYs += it.y }
@@ -91,11 +97,19 @@ object BenchAnalyzer {
             return list[(list.size * 0.75f).toInt().coerceIn(0, list.lastIndex)]
         }
 
+        fun topBotOf(list: MutableList<Float>): Pair<Float?, Float?> {
+            if (list.size < 3) return null to null
+            list.sort()
+            val top = list[(list.size * 0.12f).toInt().coerceIn(0, list.lastIndex)]
+            val bot = list[(list.size * 0.96f).toInt().coerceIn(0, list.lastIndex)]
+            return top to bot
+        }
+
         val lwAnchorX = medianOf(lwXs)
         val rwAnchorX = medianOf(rwXs)
-        barYs.sort()
-        val barTopY = if (barYs.size >= 3) barYs[(barYs.size * 0.12f).toInt().coerceIn(0, barYs.lastIndex)] else null
-        val barBotY = if (barYs.size >= 3) barYs[(barYs.size * 0.96f).toInt().coerceIn(0, barYs.lastIndex)] else null
+        val (frontTopY, frontBotY) = topBotOf(barYs)
+        val (lwTopY, lwBotY) = if (isFrontBench) (frontTopY to frontBotY) else topBotOf(lwBarYs)
+        val (rwTopY, rwBotY) = if (isFrontBench) (frontTopY to frontBotY) else topBotOf(rwBarYs)
 
         val lhMedX = medianOf(lhXs); val lhMedY = medianOf(lhYs)
         val rhMedX = medianOf(rhXs); val rhMedY = medianOf(rhYs)
@@ -120,37 +134,37 @@ object BenchAnalyzer {
             var le = p.leftElbow
             var re = p.rightElbow
 
-            fun filterWrist(w: Point2D?, anchorX: Float?, elbow: Point2D?): Point2D? {
+            fun filterWrist(w: Point2D?, anchorX: Float?, elbow: Point2D?, topY: Float?, botY: Float?): Point2D? {
                 if (w == null) return null
-                if (isFrontOrOblique && anchorX != null && abs(w.x - anchorX) > 0.065f) return null
-                if (barTopY != null && barBotY != null) {
-                    if (w.y < barTopY - 0.055f || w.y > barBotY + 0.055f) return null
+                if (isFrontBench && anchorX != null && abs(w.x - anchorX) > 0.065f) return null
+                if (topY != null && botY != null) {
+                    if (w.y < topY - 0.055f || w.y > botY + 0.055f) return null
                 }
-                if (isFrontOrOblique && shY != null && w.y > shY - 0.01f) return null
+                if (isFrontBench && shY != null && w.y > shY - 0.01f) return null
                 if (elbow != null && w.y > elbow.y + 0.025f) return null
                 return w
             }
 
-            lw = filterWrist(lw, lwAnchorX, le)
-            rw = filterWrist(rw, rwAnchorX, re)
+            lw = filterWrist(lw, lwAnchorX, le, lwTopY, lwBotY)
+            rw = filterWrist(rw, rwAnchorX, re, rwTopY, rwBotY)
 
-            // Rigid steel barbell invariant: drop lower glitched wrist if hands diverge vertically > 0.04
-            if (isFrontOrOblique && lw != null && rw != null && abs(lw.y - rw.y) > 0.04f) {
+            // Rigid steel barbell invariant applies only in FRONT view where the bar is horizontal in 2D
+            if (isFrontBench && lw != null && rw != null && abs(lw.y - rw.y) > 0.04f) {
                 if (lw.y > rw.y) lw = null else rw = null
             }
 
-            fun filterElbow(e: Point2D?, anchorX: Float?, wrist: Point2D?): Point2D? {
+            fun filterElbow(e: Point2D?, anchorX: Float?, wrist: Point2D?, topY: Float?, botY: Float?): Point2D? {
                 if (e == null) return null
-                if (isFrontOrOblique && anchorX != null && abs(e.x - anchorX) > 0.10f) return null
-                if (barTopY != null && barBotY != null) {
-                    if (e.y < barTopY - 0.01f || e.y > barBotY + 0.15f) return null
+                if (isFrontBench && anchorX != null && abs(e.x - anchorX) > 0.10f) return null
+                if (topY != null && botY != null) {
+                    if (e.y < topY - 0.01f || e.y > botY + 0.15f) return null
                 }
                 if (wrist != null && e.y < wrist.y - 0.025f) return null
                 return e
             }
 
-            le = filterElbow(le, lwAnchorX, lw)
-            re = filterElbow(re, rwAnchorX, rw)
+            le = filterElbow(le, lwAnchorX, lw, lwTopY, lwBotY)
+            re = filterElbow(re, rwAnchorX, rw, rwTopY, rwBotY)
 
             val lh = keepNear(p.leftHip, lhMedX, lhMedY, 0.09f, 0.09f)
             val rh = keepNear(p.rightHip, rhMedX, rhMedY, 0.09f, 0.09f)
@@ -326,7 +340,7 @@ object BenchAnalyzer {
     ): FrameAngles {
         if (pose3d != null) {
             val arm3d = reliableBenchArm3D(pose3d, side)
-            val elbow3d = arm3d?.let { (s, e, w) -> Geometry3DUtils.jointAngle3DDeg(s, e, w) }
+            val elbow3d = arm3d?.let { (s, e, w) -> Geometry3DUtils.benchElbowAngle3DDeg(s, e, w) }
             val forearm3d = arm3d?.let { (_, e, w) -> Geometry3DUtils.angleFromVerticalUp3DDeg(e, w) }
             val knee3d = Geometry3DUtils.kneeAngle3DDeg(pose3d, side)
             // When 3D pose exists, respect calibrated occlusion gating: if wrists are hidden behind a
@@ -346,18 +360,22 @@ object BenchAnalyzer {
         return FrameAngles(elbowAngle, forearmFromVert, kneeAngle)
     }
 
+    private fun reliableArmForSide3D(
+        pose3d: PoseLandmarks3D,
+        side: BodySide
+    ): Triple<Point3D, Point3D, Point3D>? {
+        val sh = pose3d.shoulder(side)?.takeIf { it.isReliable() } ?: return null
+        val el = pose3d.elbow(side)?.takeIf { it.isReliable() } ?: return null
+        val wr = pose3d.wrist(side)?.takeIf { it.isReliable() } ?: return null
+        return Triple(sh, el, wr)
+    }
+
     private fun reliableBenchArm3D(
         pose3d: PoseLandmarks3D,
         preferredSide: BodySide
     ): Triple<Point3D, Point3D, Point3D>? {
-        fun trySide(s: BodySide): Triple<Point3D, Point3D, Point3D>? {
-            val sh = pose3d.shoulder(s)?.takeIf { it.isReliable() } ?: return null
-            val el = pose3d.elbow(s)?.takeIf { it.isReliable() } ?: return null
-            val wr = pose3d.wrist(s)?.takeIf { it.isReliable() } ?: return null
-            return Triple(sh, el, wr)
-        }
         val other = if (preferredSide == BodySide.LEFT) BodySide.RIGHT else BodySide.LEFT
-        return trySide(preferredSide) ?: trySide(other)
+        return reliableArmForSide3D(pose3d, preferredSide) ?: reliableArmForSide3D(pose3d, other)
     }
 
     internal fun evaluateRep(
@@ -376,26 +394,54 @@ object BenchAnalyzer {
         val issues = mutableListOf<String>()
         val highlights = mutableListOf<String>()
 
-        val isProfile = cameraView == CameraView.PROFILE
+        val isSideOrOblique = cameraView != CameraView.FRONT
         var minElbowDeg = Float.POSITIVE_INFINITY
         var bottomForearmDev = 0f
         var lockoutElbowDeg = 0f
         var hasAny3DInRep = false
         var reliableArm3DCount = 0
-        var total3DFramesInRep = 0
 
-        for (i in seg.startIdx..seg.endIdx) {
+        // Extend top lockout scan up to 3 frames past seg.endIdx while bar stays near top lockout,
+        // because RepSegmenter ends a rep at 8% below the post-rep baseline (~2-3 cm before full lock).
+        val endBarY = barPoints.getOrNull(seg.endIdx)?.y
+        var lockoutHi = seg.endIdx
+        if (endBarY != null) {
+            val maxExt = min(poses.lastIndex, seg.endIdx + 3)
+            for (k in (seg.endIdx + 1)..maxExt) {
+                val by = barPoints.getOrNull(k)?.y ?: break
+                if (by <= endBarY + 0.02f) lockoutHi = k else break
+            }
+        }
+        val lockoutLo = max(seg.startIdx, seg.endIdx - 3)
+
+        // Pick one consistent 3D arm side for the rep so a brief near-arm occlusion behind a safety
+        // bar never falls back to a foreshortened/occluded far arm at lockout (while still using an
+        // unoccluded far arm when the near arm is hidden behind a 20 kg plate all rep).
+        val otherSide = if (activeSide == BodySide.LEFT) BodySide.RIGHT else BodySide.LEFT
+        var activeArmCount = 0
+        var otherArmCount = 0
+        for (i in seg.startIdx..lockoutHi) {
+            val p3 = poses3d.getOrNull(i) ?: continue
+            hasAny3DInRep = true
+            if (reliableArmForSide3D(p3, activeSide) != null) activeArmCount++
+            if (reliableArmForSide3D(p3, otherSide) != null) otherArmCount++
+        }
+        val chosenArmSide: BodySide? = when {
+            activeArmCount >= 3 -> activeSide
+            otherArmCount >= 3 -> otherSide
+            else -> null
+        }
+
+        for (i in seg.startIdx..lockoutHi) {
             val p3 = poses3d.getOrNull(i)
             if (p3 != null) {
-                hasAny3DInRep = true
-                total3DFramesInRep++
-                val arm = reliableBenchArm3D(p3, activeSide)
+                val arm = chosenArmSide?.let { reliableArmForSide3D(p3, it) }
                 if (arm != null) {
-                    reliableArm3DCount++
+                    if (i <= seg.endIdx) reliableArm3DCount++
                     val (s, e, w) = arm
-                    val elbowAng = Geometry3DUtils.jointAngle3DDeg(s, e, w)
-                    if (elbowAng < minElbowDeg) minElbowDeg = elbowAng
-                    if (i >= seg.endIdx - 3 && elbowAng > lockoutElbowDeg) {
+                    val elbowAng = Geometry3DUtils.benchElbowAngle3DDeg(s, e, w)
+                    if (i <= seg.endIdx && elbowAng < minElbowDeg) minElbowDeg = elbowAng
+                    if (i in lockoutLo..lockoutHi && elbowAng > lockoutElbowDeg) {
                         lockoutElbowDeg = elbowAng
                     }
                     if (i == seg.turnaroundIdx) {
@@ -411,22 +457,22 @@ object BenchAnalyzer {
 
             if (shoulder != null && elbow != null && wrist != null) {
                 val elbowAng = GeometryUtils.jointAngleDeg(shoulder, elbow, wrist, aspectRatio)
-                if (elbowAng < minElbowDeg) minElbowDeg = elbowAng
-                if (i >= seg.endIdx - 3 && elbowAng > lockoutElbowDeg) {
+                if (i <= seg.endIdx && elbowAng < minElbowDeg) minElbowDeg = elbowAng
+                if (i in lockoutLo..lockoutHi && elbowAng > lockoutElbowDeg) {
                     lockoutElbowDeg = elbowAng
                 }
             }
-            if (isProfile && elbow != null && wrist != null && i == seg.turnaroundIdx) {
+            if (isSideOrOblique && elbow != null && wrist != null && i == seg.turnaroundIdx) {
                 bottomForearmDev = GeometryUtils.angleFromVerticalUpDeg(elbow, wrist, aspectRatio)
             }
         }
 
-        val used3DArm = hasAny3DInRep && reliableArm3DCount >= 3
+        val used3DArm = hasAny3DInRep && chosenArmSide != null && reliableArm3DCount >= 3
         val armsOccluded3D = hasAny3DInRep && !used3DArm
 
         val bottomBar = barPoints[seg.turnaroundIdx]
         val endBar = barPoints[seg.endIdx]
-        val jCurveCm = if (isProfile && bottomBar != null && endBar != null) {
+        val jCurveCm = if (isSideOrOblique && bottomBar != null && endBar != null) {
             abs(endBar.x - bottomBar.x) * aspectRatio * cmPerNormY
         } else null
 
@@ -451,8 +497,8 @@ object BenchAnalyzer {
         // In 3D mode, elbow lockout is viewpoint-invariant (~165°+ even in foot-end / front view!).
         // In legacy 2D front/foot-end view, locked-out arms foreshorten (~135-155 deg).
         // When wrists are occluded behind 20 kg plates in side view (armsOccluded3D), skip lockout failure.
-        val lockoutFailMaxDeg = if (used3DArm || isProfile) 158f else 128f
-        val lockoutGoodMinDeg = if (used3DArm || isProfile) 165f else 140f
+        val lockoutFailMaxDeg = if (used3DArm || isSideOrOblique) 158f else 128f
+        val lockoutGoodMinDeg = if (used3DArm || isSideOrOblique) 165f else 140f
         if (!armsOccluded3D) {
             if (lockoutElbowDeg in 60f..lockoutFailMaxDeg) {
                 verdict = Verdict.NO_LIFT
@@ -461,7 +507,7 @@ object BenchAnalyzer {
                 highlights += texts.get("fb_bench_solid_lockout", lockoutElbowDeg.toInt())
             }
 
-            if ((used3DArm || isProfile) && bottomForearmDev in 18f..65f) {
+            if ((used3DArm || isSideOrOblique) && bottomForearmDev in 18f..65f) {
                 if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
                 issues += texts.get("fb_bench_forearm_off_vertical", bottomForearmDev.toInt())
             }
