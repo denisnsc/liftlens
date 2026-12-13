@@ -1,10 +1,10 @@
 package com.liftlens.app.domain.model
 
-enum class LiftType(val titleRu: String, val shortRu: String) {
-    AUTO("Автоопределение", "Авто"),
-    SQUAT("Присед со штангой", "Присед"),
-    BENCH("Жим лёжа", "Жим"),
-    DEADLIFT("Становая тяга", "Тяга")
+enum class LiftType {
+    AUTO,
+    SQUAT,
+    BENCH,
+    DEADLIFT
 }
 
 enum class BodySide {
@@ -17,19 +17,19 @@ enum class CameraView {
     FRONT
 }
 
-enum class MovementPhase(val labelRu: String) {
-    IDLE("Подготовка"),
-    ECCENTRIC("Опускание"),
-    BOTTOM_PAUSE("Пауза"),
-    CONCENTRIC("Подъём"),
-    LOCKOUT("Фиксация")
+enum class MovementPhase {
+    IDLE,
+    ECCENTRIC,
+    BOTTOM_PAUSE,
+    CONCENTRIC,
+    LOCKOUT
 }
 
-enum class Verdict(val titleRu: String, val emoji: String) {
-    GOOD_LIFT("Зачёт", "✅"),
-    BORDERLINE("На грани / замечания", "⚠️"),
-    NO_LIFT("Незачёт", "❌"),
-    INSUFFICIENT_DATA("Недостаточно данных", "❓")
+enum class Verdict(val emoji: String) {
+    GOOD_LIFT("✅"),
+    BORDERLINE("⚠️"),
+    NO_LIFT("❌"),
+    INSUFFICIENT_DATA("❓")
 }
 
 /**

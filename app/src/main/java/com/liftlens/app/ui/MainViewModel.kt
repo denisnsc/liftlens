@@ -1,17 +1,18 @@
 package com.liftlens.app.ui
 
 import android.app.Application
-import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.liftlens.app.R
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AppLanguage
-import com.liftlens.app.domain.model.AppStrings
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.RawFrameData
 import com.liftlens.app.domain.model.SetAnalysisResult
+import com.liftlens.app.localization.AndroidTextProvider
+import com.liftlens.app.localization.LocaleManager
 import com.liftlens.app.vision.AnalysisProgress
 import com.liftlens.app.vision.VideoAnalysisPipeline
 import com.liftlens.app.vision.VideoMetadata
@@ -41,13 +42,9 @@ data class MainUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val prefs = application.getSharedPreferences("liftlens_prefs", Context.MODE_PRIVATE)
-
     private val _uiState = MutableStateFlow(
         MainUiState(
-            config = AnalysisConfig(
-                language = AppLanguage.fromCode(prefs.getString("app_language", AppLanguage.EN.code))
-            )
+            config = AnalysisConfig(language = LocaleManager.currentLanguage(AppLanguage.EN))
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -57,7 +54,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var cachedMetadata: VideoMetadata? = null
 
     fun selectLanguage(language: AppLanguage) {
-        prefs.edit().putString("app_language", language.code).apply()
         val newConfig = _uiState.value.config.copy(language = language)
         val rawFrames = cachedRawFrames
         val meta = cachedMetadata
@@ -66,7 +62,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 rawFrames = rawFrames,
                 videoWidth = meta.uprightWidth,
                 videoHeight = meta.uprightHeight,
-                config = newConfig
+                config = newConfig,
+                texts = AndroidTextProvider(getApplication(), language)
             )
         } else {
             _uiState.value.result
@@ -77,6 +74,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 result = updatedResult
             )
         }
+        // Apply per-app locale natively via AppCompatDelegate (persisted by AndroidX / Android 13+)
+        LocaleManager.applyLanguage(language)
     }
 
     fun onVideoSelected(uri: Uri, fromExternalShare: Boolean = false) {
@@ -138,13 +137,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startAnalysis() {
         val state = _uiState.value
         val uri = state.inputVideoUri ?: return
-        val lang = state.config.language
+        val localizedCtx = LocaleManager.localizedContext(getApplication(), state.config.language)
         analysisJob?.cancel()
 
         _uiState.update {
             it.copy(
                 isAnalyzing = true,
-                progress = AnalysisProgress(AppStrings.stagePreparing(lang), 0.01f),
+                progress = AnalysisProgress(localizedCtx.getString(R.string.stage_preparing), 0.01f),
                 errorMessage = null
             )
         }
@@ -173,13 +172,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: CancellationException) {
                 _uiState.update { it.copy(isAnalyzing = false) }
             } catch (e: Exception) {
-                val currentLang = _uiState.value.config.language
+                val errCtx = LocaleManager.localizedContext(getApplication(), _uiState.value.config.language)
                 _uiState.update {
                     it.copy(
                         isAnalyzing = false,
-                        errorMessage = AppStrings.analysisErrorPrefix(
-                            e.localizedMessage ?: e.javaClass.simpleName,
-                            currentLang
+                        errorMessage = errCtx.getString(
+                            R.string.error_analysis_prefix,
+                            e.localizedMessage ?: e.javaClass.simpleName
                         )
                     )
                 }

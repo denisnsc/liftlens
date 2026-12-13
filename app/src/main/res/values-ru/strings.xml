@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Lifts -->
+    <string name="lift_title_auto">Автоопределение</string>
+    <string name="lift_title_squat">Присед со штангой</string>
+    <string name="lift_title_bench">Жим лёжа</string>
+    <string name="lift_title_deadlift">Становая тяга</string>
+    <string name="lift_short_auto">Авто</string>
+    <string name="lift_short_squat">Присед</string>
+    <string name="lift_short_bench">Жим</string>
+    <string name="lift_short_deadlift">Тяга</string>
+
+    <!-- Phases -->
+    <string name="phase_idle">Подготовка</string>
+    <string name="phase_eccentric">Опускание</string>
+    <string name="phase_bottom_pause">Пауза</string>
+    <string name="phase_concentric">Подъём</string>
+    <string name="phase_lockout">Фиксация</string>
+
+    <!-- Verdicts -->
+    <string name="verdict_good_lift">Зачёт</string>
+    <string name="verdict_borderline">На грани / замечания</string>
+    <string name="verdict_no_lift">Незачёт</string>
+    <string name="verdict_insufficient_data">Недостаточно данных</string>
+    <string name="verdict_hud_good_lift">ЗАЧЁТ</string>
+    <string name="verdict_hud_borderline">НА ГРАНИ</string>
+    <string name="verdict_hud_no_lift">НЕЗАЧЁТ</string>
+    <string name="verdict_hud_insufficient_data">НЕТ ДАННЫХ</string>
+
+    <!-- Units -->
+    <string name="unit_sec">с</string>
+    <string name="unit_cm">см</string>
+    <string name="unit_mps">м/с</string>
+
+    <!-- Main UI -->
+    <string name="ui_app_subtitle">Офлайн-разбор техники • Присед / Жим / Тяга</string>
+    <string name="ui_pick_another_video_cd">Выбрать другое видео</string>
+    <string name="ui_hero_title">Анализ техники пауэрлифтинга</string>
+    <string name="ui_hero_description">100% офлайн на телефоне — без серверов и API.\nСчитает все повторы в подходе, рисует траекторию штанги, углы (досед, спина, локти) и формирует разбор для Telegram.</string>
+    <string name="ui_pick_video_button">Выбрать видео подхода</string>
+    <string name="ui_telegram_tip_title">Как быстро кидать видео из Telegram?</string>
+    <string name="ui_telegram_tip_body">1. Открой видео подхода в чате Telegram\n2. Нажми «Поделиться» → выбери LiftLens\n3. Через несколько секунд отправь готовое видео с разбором обратно в чат!</string>
+    <string name="ui_received_from_share_banner">Видео получено через «Поделиться» — проверь настройки и жми старт</string>
+    <string name="ui_exercise_section_title">Упражнение</string>
+    <string name="ui_strict_ipf_title">Строгий судья IPF</string>
+    <string name="ui_strict_ipf_subtitle">Жёсткий досед ниже параллели и пауза в жиме</string>
+    <string name="ui_lifter_height_label">Рост атлета (для масштаба см и м/с)</string>
+    <string name="ui_overlay_options_label">Что рисовать на видео</string>
+    <string name="ui_chip_bar_path">Траектория</string>
+    <string name="ui_chip_skeleton">Скелет</string>
+    <string name="ui_chip_angles">Углы</string>
+    <string name="ui_analyze_button">Анализировать подход (офлайн)</string>
+    <string name="ui_choose_different_video">Выбрать другое видео</string>
+    <string name="ui_processing_on_device">Обработка видео на устройстве…</string>
+    <string name="ui_processing_hint">Всё считается локально на GPU/CPU телефона</string>
+    <string name="ui_cancel_button">Отмена</string>
+    <string name="ui_tab_analyzed">Разбор</string>
+    <string name="ui_tab_original">Оригинал</string>
+    <string name="ui_reps_short_one">1 повт.</string>
+    <string name="ui_reps_short_many">%1$d повт.</string>
+    <string name="ui_send_to_telegram">Отправить видео и разбор в Telegram</string>
+    <string name="ui_btn_text">Текст</string>
+    <string name="ui_btn_gallery">Галерея</string>
+    <string name="ui_btn_more">Ещё</string>
+    <string name="ui_overall_verdict_line">Общий вердикт: %1$s</string>
+    <string name="ui_reps_summary_hint">Обнаружено повторов: %1$d (чистых: %2$d) • Нажми на повтор, чтобы перемотать видео</string>
+    <string name="ui_report_preview_title">Текст разбора для чата</string>
+    <string name="ui_copy_label">Копировать</string>
+    <string name="ui_reanalyze_button">Пересчитать</string>
+    <string name="ui_new_video_button">Новое видео</string>
+    <string name="ui_rep_card_header">Повтор #%1$d  (%2$s–%3$s%4$s)</string>
+    <string name="ui_tile_parallel">Параллель</string>
+    <string name="ui_tile_torso">Корпус</string>
+    <string name="ui_tile_pause">Пауза</string>
+    <string name="ui_tile_lockout">Локаут</string>
+    <string name="ui_tile_back_start">Спина старт</string>
+    <string name="ui_tile_hip_lockout">Локаут таз</string>
+    <string name="ui_tile_drift">Разброс</string>
+    <string name="ui_tile_speed">Скорость</string>
+
+    <!-- Pipeline Progress & Errors -->
+    <string name="stage_preparing">Подготовка…</string>
+    <string name="stage_reading_metadata">Читаем метаданные видео…</string>
+    <string name="stage_detecting_pose">Распознаём скелет и штангу (офлайн)…</string>
+    <string name="stage_analyzing_pose_pct">Анализ позы и траектории (%1$d%%)…</string>
+    <string name="stage_computing_metrics">Считаем повторы, углы и темп…</string>
+    <string name="stage_rendering_overlay">Рендерим видео с траекторией и HUD…</string>
+    <string name="stage_encoding_pct">Кодируем MP4 для Telegram (%1$d%%)…</string>
+    <string name="stage_done">Готово!</string>
+    <string name="error_analysis_prefix">Ошибка анализа видео: %1$s</string>
+
+    <!-- Video HUD -->
+    <string name="hud_rep_active">Повтор %1$d/%2$d • %3$s</string>
+    <string name="hud_rep_idle">Повторов: %1$d • %2$s</string>
+    <string name="hud_drift_line">Смещение: %1$s см</string>
+    <string name="hud_bottom_squat">Параллель: %1$s   |   Корпус: %2$s   |   Колено: %3$s</string>
+    <string name="hud_bottom_bench">Локоть: %1$s   |   Предплечье: %2$s   |   V: %3$s</string>
+    <string name="hud_bottom_deadlift">Спина: %1$s   |   Таз: %2$s   |   Колено: %3$s</string>
+
+    <!-- Share & Gallery Toasts -->
+    <string name="toast_copied">Разбор скопирован в буфер обмена</string>
+    <string name="toast_opening_telegram">Открываем Telegram (текст разбора также скопирован в буфер)</string>
+    <string name="share_chooser_title">Поделиться разбором подхода</string>
+    <string name="toast_saved_gallery">Сохранено в Галерею (Movies/LiftLens)</string>
+    <string name="toast_save_failed">Не удалось сохранить: %1$s</string>
+
+    <!-- Technique Report -->
+    <string name="report_empty_frames">Не удалось распознать кадры видео. Попробуй другое видео в профиль или под углом 3/4.</string>
+    <string name="report_header">%1$s %2$s — разбор подхода</string>
+    <string name="report_no_reps_title">⚠️ Полноценных повторов не обнаружено.</string>
+    <string name="report_no_reps_tip">Совет: снимай видео сбоку или под углом 3/4 так, чтобы тело и штанга полностью попадали в кадр.</string>
+    <string name="report_verdict_line">%1$s Вердикт: %2$s (%3$d из %4$d повторов чисто)</string>
+    <string name="report_rep_header">%1$s Повтор %2$d (%3$s–%4$s%5$s):</string>
+    <string name="report_squat_depth_below">ниже параллели</string>
+    <string name="report_squat_depth_borderline">на грани параллели</string>
+    <string name="report_squat_depth_above">выше параллели</string>
+    <string name="report_squat_depth_line">  • Глубина: %1$s (%2$s)</string>
+    <string name="report_squat_torso_line">  • Макс. наклон корпуса: %1$d° | Колено: %2$s°</string>
+    <string name="report_bench_pause_line">  • Пауза на груди: %1$s%2$s | Локаут локтей: %3$s°</string>
+    <string name="report_bench_forearm_line">  • Отклонение предплечья: %1$d°%2$s</string>
+    <string name="report_bench_jcurve_suffix"> | J-траектория: %1$s %2$s</string>
+    <string name="report_deadlift_back_line">  • Угол спины на старте: %1$d° к полу</string>
+    <string name="report_deadlift_lockout_line">  • Локаут: таз %1$s° / колени %2$s°</string>
+    <string name="report_speed_value">Скорость: ~%1$s %2$s (пик %3$s)</string>
+    <string name="report_speed_na">Скорость: н/д</string>
+    <string name="report_bar_path_line">  • Траектория: разброс %1$s %2$s | %3$s</string>
+    <string name="report_tempo_deadlift">  • Темп: тяга %1$s%4$s / фиксация %2$s%4$s / спуск %3$s%4$s</string>
+    <string name="report_tempo_standard">  • Темп: вниз %1$s%4$s / пауза %2$s%4$s / вверх %3$s%4$s</string>
+    <string name="report_strengths_header">👍 Плюсы:</string>
+    <string name="report_focus_header">🎯 Над чем поработать:</string>
+    <string name="report_chat_squat_clean">🏆 Три белых огня! Параллель пробита уверенно (%1$s), вопросы в чате сняты.</string>
+    <string name="report_chat_generic_clean">🏆 Чистая техника — три белых огня!</string>
+    <string name="report_footer">⚡ Разобрано локально в LiftLens</string>
+
+    <!-- Squat Biomechanics Feedback -->
+    <string name="fb_squat_torso_lean">Сильный наклон корпуса вперёд (%1$d°)</string>
+    <string name="fb_squat_good_morning">Таз уходит вверх быстрее плеч на выходе из нижней точки («клёвок»)</string>
+    <string name="fb_squat_lateral_shift">Заметное боковое смещение грифа (%1$s см) — контролируй симметрию</string>
+    <string name="fb_squat_symmetrical_bar">Ровное симметричное движение грифа (разброс %1$s см)</string>
+    <string name="fb_squat_forward_drift">Смещение грифа вперёд на %1$s см — держи центр тяжести на середине стопы</string>
+    <string name="fb_squat_vertical_bar">Ровная вертикальная траектория грифа (разброс %1$s см)</string>
+    <string name="fb_squat_large_shift">Большое горизонтальное смещение грифа (%1$s см)</string>
+    <string name="fb_squat_depth_unmeasurable">Не удалось надёжно измерить глубину приседа (таз или колено перекрыты в нижней точке)</string>
+    <string name="fb_squat_solid_depth">Уверенный досед (%1$s к параллели)</string>
+    <string name="fb_squat_borderline_depth">Глубина на грани параллели (%1$s) — судьи IPF могут не засчитать</string>
+    <string name="fb_squat_high">Недосед (%1$s выше параллели)</string>
+
+    <!-- Bench Biomechanics Feedback -->
+    <string name="fb_bench_clear_pause">Чёткая пауза на груди (%1$sс)</string>
+    <string name="fb_bench_short_pause">Короткая пауза на груди (%1$sс) — для соревновательного жима нужна чёткая фиксация</string>
+    <string name="fb_bench_no_pause">Жим в отбив / без паузы (%1$sс)</string>
+    <string name="fb_bench_incomplete_lockout">Нет полного локаута локтей вверху (%1$d°)</string>
+    <string name="fb_bench_solid_lockout">Уверенный локаут (%1$d°)</string>
+    <string name="fb_bench_forearm_off_vertical">Предплечье завалено от вертикали на %1$d° в нижней точке</string>
+    <string name="fb_bench_hips_lifted">Отрыв таза от лавки во время жима (~%1$s см)</string>
+    <string name="fb_bench_hips_planted">Таз стабильно прижат к лавке</string>
+    <string name="fb_bench_foot_movement">Смещение стоп / отрыв пяток во время жима (~%1$s см)</string>
+    <string name="fb_bench_stable_feet">Уверенная постановка стоп</string>
+
+    <!-- Deadlift Biomechanics Feedback -->
+    <string name="fb_deadlift_incomplete_hip">Недотяг в тазу на локауте (%1$d°)</string>
+    <string name="fb_deadlift_soft_knees">Мягкие колени в верхней точке (%1$d°)</string>
+    <string name="fb_deadlift_clean_lockout">Чёткий локаут (таз %1$d°, колени %2$d°)</string>
+    <string name="fb_deadlift_hitching">Замечено проседание грифа / подбив по ходу подъёма</string>
+    <string name="fb_deadlift_hips_early">Таз улетает вверх раньше отрыва штанги — выбери люфт грифа и напряги широчайшие на старте</string>
+    <string name="fb_deadlift_bar_drift">Гриф уходит от голеней вперёд на %1$s см</string>
+    <string name="fb_deadlift_tight_bar">Гриф идёт плотно вдоль ног (отклонение %1$s см)</string>
+</resources>

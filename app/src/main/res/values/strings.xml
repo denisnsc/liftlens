@@ -1,4 +1,170 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LiftLens</string>
+    <string name="app_name" translatable="false">LiftLens</string>
+
+    <!-- Lifts -->
+    <string name="lift_title_auto">Auto-detect</string>
+    <string name="lift_title_squat">Barbell Squat</string>
+    <string name="lift_title_bench">Bench Press</string>
+    <string name="lift_title_deadlift">Deadlift</string>
+    <string name="lift_short_auto">Auto</string>
+    <string name="lift_short_squat">Squat</string>
+    <string name="lift_short_bench">Bench</string>
+    <string name="lift_short_deadlift">Deadlift</string>
+
+    <!-- Phases -->
+    <string name="phase_idle">Setup</string>
+    <string name="phase_eccentric">Descent</string>
+    <string name="phase_bottom_pause">Pause</string>
+    <string name="phase_concentric">Ascent</string>
+    <string name="phase_lockout">Lockout</string>
+
+    <!-- Verdicts -->
+    <string name="verdict_good_lift">Good Lift</string>
+    <string name="verdict_borderline">Borderline / Notes</string>
+    <string name="verdict_no_lift">No Lift</string>
+    <string name="verdict_insufficient_data">Insufficient Data</string>
+    <string name="verdict_hud_good_lift">GOOD LIFT</string>
+    <string name="verdict_hud_borderline">BORDERLINE</string>
+    <string name="verdict_hud_no_lift">NO LIFT</string>
+    <string name="verdict_hud_insufficient_data">NO DATA</string>
+
+    <!-- Units -->
+    <string name="unit_sec">s</string>
+    <string name="unit_cm">cm</string>
+    <string name="unit_mps">m/s</string>
+
+    <!-- Main UI -->
+    <string name="ui_app_subtitle">Offline technique analysis • Squat / Bench / Deadlift</string>
+    <string name="ui_pick_another_video_cd">Pick another video</string>
+    <string name="ui_hero_title">Powerlifting Technique Analysis</string>
+    <string name="ui_hero_description">100% offline on your phone — no servers or API keys.\nCounts every rep in a set, draws bar path and joint angles (depth, torso, elbows), and creates a ready-to-share report for Telegram.</string>
+    <string name="ui_pick_video_button">Select Lift Video</string>
+    <string name="ui_telegram_tip_title">Quick workflow with Telegram</string>
+    <string name="ui_telegram_tip_body">1. Open a lift video in any Telegram chat\n2. Tap Share → LiftLens\n3. Seconds later, send the annotated video and breakdown right back to the chat!</string>
+    <string name="ui_received_from_share_banner">Video received via Share — check settings and tap Analyze</string>
+    <string name="ui_exercise_section_title">Exercise</string>
+    <string name="ui_strict_ipf_title">Strict IPF Judge</string>
+    <string name="ui_strict_ipf_subtitle">Competition squat depth below parallel &amp; bench chest pause</string>
+    <string name="ui_lifter_height_label">Lifter height (for cm &amp; m/s scale)</string>
+    <string name="ui_overlay_options_label">Video overlays</string>
+    <string name="ui_chip_bar_path">Bar Path</string>
+    <string name="ui_chip_skeleton">Skeleton</string>
+    <string name="ui_chip_angles">Angles</string>
+    <string name="ui_analyze_button">Analyze Set (Offline)</string>
+    <string name="ui_choose_different_video">Choose another video</string>
+    <string name="ui_processing_on_device">Processing video on device…</string>
+    <string name="ui_processing_hint">Everything runs locally on your phone\'s GPU/CPU</string>
+    <string name="ui_cancel_button">Cancel</string>
+    <string name="ui_tab_analyzed">Analyzed</string>
+    <string name="ui_tab_original">Original</string>
+    <string name="ui_reps_short_one">1 rep</string>
+    <string name="ui_reps_short_many">%1$d reps</string>
+    <string name="ui_send_to_telegram">Send Video &amp; Report to Telegram</string>
+    <string name="ui_btn_text">Text</string>
+    <string name="ui_btn_gallery">Gallery</string>
+    <string name="ui_btn_more">More</string>
+    <string name="ui_overall_verdict_line">Overall verdict: %1$s</string>
+    <string name="ui_reps_summary_hint">Detected reps: %1$d (clean: %2$d) • Tap a rep to jump in video</string>
+    <string name="ui_report_preview_title">Chat breakdown text</string>
+    <string name="ui_copy_label">Copy</string>
+    <string name="ui_reanalyze_button">Re-analyze</string>
+    <string name="ui_new_video_button">New Video</string>
+    <string name="ui_rep_card_header">Rep #%1$d  (%2$s–%3$s%4$s)</string>
+    <string name="ui_tile_parallel">Depth</string>
+    <string name="ui_tile_torso">Torso</string>
+    <string name="ui_tile_pause">Pause</string>
+    <string name="ui_tile_lockout">Lockout</string>
+    <string name="ui_tile_back_start">Start Back</string>
+    <string name="ui_tile_hip_lockout">Hip Lock</string>
+    <string name="ui_tile_drift">Drift</string>
+    <string name="ui_tile_speed">Speed</string>
+
+    <!-- Pipeline Progress & Errors -->
+    <string name="stage_preparing">Preparing…</string>
+    <string name="stage_reading_metadata">Reading video metadata…</string>
+    <string name="stage_detecting_pose">Detecting skeleton &amp; barbell (offline)…</string>
+    <string name="stage_analyzing_pose_pct">Analyzing pose &amp; bar path (%1$d%%)…</string>
+    <string name="stage_computing_metrics">Computing reps, angles &amp; tempo…</string>
+    <string name="stage_rendering_overlay">Rendering bar path &amp; HUD overlay…</string>
+    <string name="stage_encoding_pct">Encoding MP4 for Telegram (%1$d%%)…</string>
+    <string name="stage_done">Done!</string>
+    <string name="error_analysis_prefix">Video analysis error: %1$s</string>
+
+    <!-- Video HUD -->
+    <string name="hud_rep_active">Rep %1$d/%2$d • %3$s</string>
+    <string name="hud_rep_idle">Reps: %1$d • %2$s</string>
+    <string name="hud_drift_line">Drift: %1$s cm</string>
+    <string name="hud_bottom_squat">Parallel: %1$s   |   Torso: %2$s   |   Knee: %3$s</string>
+    <string name="hud_bottom_bench">Elbow: %1$s   |   Forearm: %2$s   |   V: %3$s</string>
+    <string name="hud_bottom_deadlift">Back: %1$s   |   Hip: %2$s   |   Knee: %3$s</string>
+
+    <!-- Share & Gallery Toasts -->
+    <string name="toast_copied">Report copied to clipboard</string>
+    <string name="toast_opening_telegram">Opening Telegram (report also copied to clipboard)</string>
+    <string name="share_chooser_title">Share lift analysis</string>
+    <string name="toast_saved_gallery">Saved to Gallery (Movies/LiftLens)</string>
+    <string name="toast_save_failed">Could not save video: %1$s</string>
+
+    <!-- Technique Report -->
+    <string name="report_empty_frames">Could not detect frames in this video. Try a side or 3/4-angle clip.</string>
+    <string name="report_header">%1$s %2$s — Set Analysis</string>
+    <string name="report_no_reps_title">⚠️ No complete reps detected.</string>
+    <string name="report_no_reps_tip">Tip: film from a side or 3/4 angle so both body and barbell stay fully in frame.</string>
+    <string name="report_verdict_line">%1$s Verdict: %2$s (%3$d/%4$d clean reps)</string>
+    <string name="report_rep_header">%1$s Rep %2$d (%3$s–%4$s%5$s):</string>
+    <string name="report_squat_depth_below">below parallel</string>
+    <string name="report_squat_depth_borderline">borderline parallel</string>
+    <string name="report_squat_depth_above">above parallel</string>
+    <string name="report_squat_depth_line">  • Depth: %1$s (%2$s)</string>
+    <string name="report_squat_torso_line">  • Max torso lean: %1$d° | Knee: %2$s°</string>
+    <string name="report_bench_pause_line">  • Chest pause: %1$s%2$s | Elbow lockout: %3$s°</string>
+    <string name="report_bench_forearm_line">  • Forearm angle off vertical: %1$d°%2$s</string>
+    <string name="report_bench_jcurve_suffix"> | J-curve: %1$s %2$s</string>
+    <string name="report_deadlift_back_line">  • Start back angle: %1$d° to floor</string>
+    <string name="report_deadlift_lockout_line">  • Lockout: hips %1$s° / knees %2$s°</string>
+    <string name="report_speed_value">Speed: ~%1$s %2$s (peak %3$s)</string>
+    <string name="report_speed_na">Speed: n/a</string>
+    <string name="report_bar_path_line">  • Bar path: %1$s %2$s drift | %3$s</string>
+    <string name="report_tempo_deadlift">  • Tempo: pull %1$s%4$s / hold %2$s%4$s / down %3$s%4$s</string>
+    <string name="report_tempo_standard">  • Tempo: down %1$s%4$s / pause %2$s%4$s / up %3$s%4$s</string>
+    <string name="report_strengths_header">👍 Strengths:</string>
+    <string name="report_focus_header">🎯 Focus areas:</string>
+    <string name="report_chat_squat_clean">🏆 Three white lights! Parallel clearly broken (%1$s).</string>
+    <string name="report_chat_generic_clean">🏆 Clean technique — three white lights!</string>
+    <string name="report_footer">⚡ Analyzed offline with LiftLens</string>
+
+    <!-- Squat Biomechanics Feedback -->
+    <string name="fb_squat_torso_lean">Excessive forward torso lean (%1$d°)</string>
+    <string name="fb_squat_good_morning">Hips rise faster than shoulders out of the hole (good-morning pattern)</string>
+    <string name="fb_squat_lateral_shift">Noticeable lateral bar shift (%1$s cm) — focus on symmetry</string>
+    <string name="fb_squat_symmetrical_bar">Balanced symmetrical bar path (%1$s cm spread)</string>
+    <string name="fb_squat_forward_drift">Bar drifts forward by %1$s cm — keep balance over midfoot</string>
+    <string name="fb_squat_vertical_bar">Straight vertical bar path (%1$s cm spread)</string>
+    <string name="fb_squat_large_shift">Large horizontal bar shift (%1$s cm)</string>
+    <string name="fb_squat_depth_unmeasurable">Squat depth could not be measured reliably (hip or knee occluded at bottom)</string>
+    <string name="fb_squat_solid_depth">Solid depth (%1$s below parallel)</string>
+    <string name="fb_squat_borderline_depth">Borderline depth (%1$s) — IPF judges may call it high</string>
+    <string name="fb_squat_high">High squat (%1$s above parallel)</string>
+
+    <!-- Bench Biomechanics Feedback -->
+    <string name="fb_bench_clear_pause">Clear chest pause (%1$ss)</string>
+    <string name="fb_bench_short_pause">Short chest pause (%1$ss) — competition bench requires a distinct pause</string>
+    <string name="fb_bench_no_pause">Touch-and-go / no pause on chest (%1$ss)</string>
+    <string name="fb_bench_incomplete_lockout">Incomplete elbow lockout at top (%1$d°)</string>
+    <string name="fb_bench_solid_lockout">Solid elbow lockout (%1$d°)</string>
+    <string name="fb_bench_forearm_off_vertical">Forearm off vertical by %1$d° at chest</string>
+    <string name="fb_bench_hips_lifted">Hips lifted off the bench during press (~%1$s cm)</string>
+    <string name="fb_bench_hips_planted">Glutes stay planted on the bench</string>
+    <string name="fb_bench_foot_movement">Foot movement / heel lift during press (~%1$s cm)</string>
+    <string name="fb_bench_stable_feet">Stable foot placement</string>
+
+    <!-- Deadlift Biomechanics Feedback -->
+    <string name="fb_deadlift_incomplete_hip">Incomplete hip lockout at top (%1$d°)</string>
+    <string name="fb_deadlift_soft_knees">Soft knees at lockout (%1$d°)</string>
+    <string name="fb_deadlift_clean_lockout">Clean lockout (hips %1$d°, knees %2$d°)</string>
+    <string name="fb_deadlift_hitching">Downward bar dip / hitching detected during the pull</string>
+    <string name="fb_deadlift_hips_early">Hips shoot up before bar breaks off — pull the slack out and engage lats</string>
+    <string name="fb_deadlift_bar_drift">Bar drifts forward off shins by %1$s cm</string>
+    <string name="fb_deadlift_tight_bar">Bar stays tight along legs (%1$s cm spread)</string>
 </resources>

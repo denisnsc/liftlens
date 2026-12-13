@@ -12,8 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.core.content.FileProvider
-import com.liftlens.app.domain.model.AppLanguage
-import com.liftlens.app.domain.model.AppStrings
+import com.liftlens.app.R
 import java.io.File
 
 /**
@@ -22,7 +21,7 @@ import java.io.File
  */
 object TelegramShareHelper {
 
-    // Telegram hard-caps media captions at 1024 UTF-8 chars (exceeding it fails with MEDIA_CAPTION_TOO_LONG!).
+    // Telegram hard-caps media captions at 1024 UTF-8 chars (exceeding it fails with MEDIA_CAPTION_TOO_LONG).
     private const val MAX_TELEGRAM_CAPTION_CHARS = 920
 
     private val TELEGRAM_PACKAGES = listOf(
@@ -37,20 +36,15 @@ object TelegramShareHelper {
     fun copyReportToClipboard(
         context: Context,
         reportText: String,
-        lang: AppLanguage = AppLanguage.EN,
         showToast: Boolean = true
     ) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("LiftLens report", reportText))
         if (showToast) {
-            Toast.makeText(context, AppStrings.toastCopied(lang), Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, context.getString(R.string.toast_copied), Toast.LENGTH_SHORT).show()
         }
     }
 
-    /**
-     * Ensures the caption attached to a shared video never exceeds Telegram's 1024-char limit,
-     * while preserving header, verdict, and key per-rep / summary lines.
-     */
     fun buildTelegramCaption(fullReport: String, maxChars: Int = MAX_TELEGRAM_CAPTION_CHARS): String {
         val trimmed = fullReport.trim()
         if (trimmed.length <= maxChars) return trimmed
@@ -61,11 +55,9 @@ object TelegramShareHelper {
     fun shareToTelegram(
         context: Context,
         videoFile: File,
-        reportText: String,
-        lang: AppLanguage = AppLanguage.EN
+        reportText: String
     ) {
-        // Always copy the full unabridged report to clipboard
-        copyReportToClipboard(context, reportText, lang, showToast = false)
+        copyReportToClipboard(context, reportText, showToast = false)
 
         val uri = fileUri(context, videoFile)
         val installedTelegram = findInstalledTelegramPackage(context)
@@ -90,24 +82,23 @@ object TelegramShareHelper {
 
         try {
             if (installedTelegram != null) {
-                Toast.makeText(context, AppStrings.toastOpeningTelegram(lang), Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, context.getString(R.string.toast_opening_telegram), Toast.LENGTH_SHORT).show()
                 context.startActivity(sendIntent)
             } else {
-                val chooser = Intent.createChooser(sendIntent, AppStrings.shareChooserTitle(lang))
+                val chooser = Intent.createChooser(sendIntent, context.getString(R.string.share_chooser_title))
                 context.startActivity(chooser)
             }
         } catch (_: Exception) {
-            shareGeneric(context, videoFile, reportText, lang)
+            shareGeneric(context, videoFile, reportText)
         }
     }
 
     fun shareGeneric(
         context: Context,
         videoFile: File,
-        reportText: String,
-        lang: AppLanguage = AppLanguage.EN
+        reportText: String
     ) {
-        copyReportToClipboard(context, reportText, lang, showToast = false)
+        copyReportToClipboard(context, reportText, showToast = false)
         val uri = fileUri(context, videoFile)
         val safeCaption = buildTelegramCaption(reportText)
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -117,13 +108,12 @@ object TelegramShareHelper {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             clipData = ClipData.newUri(context.contentResolver, "LiftLens video", uri)
         }
-        context.startActivity(Intent.createChooser(sendIntent, AppStrings.shareChooserTitle(lang)))
+        context.startActivity(Intent.createChooser(sendIntent, context.getString(R.string.share_chooser_title)))
     }
 
     fun saveVideoToGallery(
         context: Context,
-        videoFile: File,
-        lang: AppLanguage = AppLanguage.EN
+        videoFile: File
     ): Boolean {
         return try {
             val fileName = "LiftLens_${System.currentTimeMillis()}.mp4"
@@ -145,10 +135,14 @@ object TelegramShareHelper {
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
             }
-            Toast.makeText(context, AppStrings.toastSavedGallery(lang), Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, context.getString(R.string.toast_saved_gallery), Toast.LENGTH_SHORT).show()
             true
         } catch (e: Exception) {
-            Toast.makeText(context, AppStrings.toastSaveFailed(e.message, lang), Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                context,
+                context.getString(R.string.toast_save_failed, e.message ?: ""),
+                Toast.LENGTH_LONG
+            ).show()
             false
         }
     }

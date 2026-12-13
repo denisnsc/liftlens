@@ -11,6 +11,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.SetAnalysisResult
+import com.liftlens.app.localization.AndroidTextProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -57,7 +58,13 @@ object GlVideoTranscoder {
 
         val overlayBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val overlayCanvas = Canvas(overlayBitmap)
-        val overlayRenderer = OverlayRenderer(outW, outH, result, config)
+        val overlayRenderer = OverlayRenderer(
+            width = outW,
+            height = outH,
+            result = result,
+            config = config,
+            texts = AndroidTextProvider(context, config.language)
+        )
         val stMatrix = FloatArray(16)
 
         val audioCopyBuf = ByteBuffer.allocateDirect(256 * 1024)

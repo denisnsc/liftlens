@@ -1,0 +1,359 @@
+package com.liftlens.app.domain.biomechanics.squat
+
+import com.liftlens.app.domain.biomechanics.GeometryUtils
+import com.liftlens.app.domain.biomechanics.RepSegmenter
+import com.liftlens.app.domain.biomechanics.SignalSmoothing
+import com.liftlens.app.domain.biomechanics.common.BiomechanicsCommon
+import com.liftlens.app.domain.biomechanics.common.FrameAngles
+import com.liftlens.app.domain.biomechanics.common.RepCommonStats
+import com.liftlens.app.domain.localization.TextProvider
+import com.liftlens.app.domain.model.BodySide
+import com.liftlens.app.domain.model.CameraView
+import com.liftlens.app.domain.model.Point2D
+import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.RepMetrics
+import com.liftlens.app.domain.model.Verdict
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Squat-specific biomechanics: bar anchoring, symmetric/profile depth measurement,
+ * in-rep knee interpolation, good-morning detection, and IPF depth judging.
+ */
+object SquatAnalyzer {
+
+    const val MAX_IN_REP_KNEE_GAP_US = 250_000L
+    const val BOTTOM_WINDOW_HALF_US = 300_000L
+    const val MIN_OBSERVED_DEPTH_SAMPLES = 2
+
+    private data class DepthSample(
+        val deg: Float,
+        val directlyObserved: Boolean
+    )
+
+    fun deriveBarAnchor(
+        pose: PoseLandmarks,
+        side: BodySide,
+        isFrontOrOblique: Boolean
+    ): Point2D? {
+        if (isFrontOrOblique) {
+            val ls = pose.leftShoulder
+            val rs = pose.rightShoulder
+            return when {
+                ls != null && rs != null -> Point2D(
+                    x = (ls.x + rs.x) * 0.5f,
+                    y = (ls.y + rs.y) * 0.5f,
+                    confidence = min(ls.confidence, rs.confidence)
+                )
+                else -> pose.shoulder(side) ?: ls ?: rs
+            }
+        }
+        val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
+        val wrist = pose.wrist(side)
+        return when {
+            shoulder != null && wrist != null && wrist.confidence > 0.55f -> Point2D(
+                x = shoulder.x * 0.80f + wrist.x * 0.20f,
+                y = shoulder.y * 0.84f + wrist.y * 0.16f,
+                confidence = min(shoulder.confidence, wrist.confidence)
+            )
+            shoulder != null -> shoulder
+            else -> wrist
+        }
+    }
+
+    internal fun computeFrameAngles(
+        pose: PoseLandmarks,
+        side: BodySide,
+        cameraView: CameraView,
+        aspectRatio: Float,
+        calibratedFemurNormY: Float
+    ): FrameAngles {
+        val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
+        val hip = pose.hip(side) ?: pose.leftHip ?: pose.rightHip
+        val depthDeg = computeSymmetricOrSideDepth(pose, side, cameraView, aspectRatio, calibratedFemurNormY)
+        val torsoLeanDeg = if (hip != null && shoulder != null) {
+            GeometryUtils.angleFromVerticalUpDeg(hip, shoulder, aspectRatio)
+        } else null
+        val kneeAngle = BiomechanicsCommon.kneeAngleDeg(pose, side, aspectRatio)
+        return FrameAngles(depthDeg, torsoLeanDeg, kneeAngle)
+    }
+
+    internal fun evaluateRep(
+        seg: RepSegmenter.RawRepSegment,
+        rawSubjectPoses: List<PoseLandmarks?>,
+        smoothedPoses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
+        activeSide: BodySide,
+        cameraView: CameraView,
+        aspectRatio: Float,
+        calibratedFemurNormY: Float,
+        common: RepCommonStats,
+        strictIpf: Boolean,
+        texts: TextProvider
+    ): RepMetrics {
+        val issues = mutableListOf<String>()
+        val highlights = mutableListOf<String>()
+
+        // 1. Collect bottom-window depth samples strictly within [seg.startIdx..seg.endIdx]
+        val turnTs = timestampsUs[seg.turnaroundIdx]
+        val bottomDepthSamples = mutableListOf<DepthSample>()
+        for (i in seg.startIdx..seg.endIdx) {
+            if (abs(timestampsUs[i] - turnTs) > BOTTOM_WINDOW_HALF_US) continue
+            val sample = measureInRepDepth(
+                rawPoses = rawSubjectPoses,
+                timestampsUs = timestampsUs,
+                frameIdx = i,
+                repStartIdx = seg.startIdx,
+                repEndIdx = seg.endIdx,
+                activeSide = activeSide,
+                cameraView = cameraView,
+                aspectRatio = aspectRatio,
+                calibratedFemurNormY = calibratedFemurNormY
+            )
+            if (sample != null) bottomDepthSamples += sample
+        }
+
+        // Compute moving median strictly over DIRECTLY OBSERVED hip-knee pairs so an isolated
+        // bad knee coordinate cannot infect adjacent interpolated frames.
+        val observedDepths = bottomDepthSamples.filter { it.directlyObserved }.map { it.deg }
+        val depthValue: Float? = if (observedDepths.size >= MIN_OBSERVED_DEPTH_SAMPLES) {
+            SignalSmoothing.movingMedian3(observedDepths).minOrNull()
+        } else null
+
+        var maxTorsoLean = 0f
+        var minKneeDeg = Float.POSITIVE_INFINITY
+        val bottomLeans = mutableListOf<Float>()
+
+        for (i in seg.startIdx..seg.endIdx) {
+            val p = smoothedPoses[i] ?: continue
+            val shoulder = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
+            val hip = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
+            val knee = p.knee(activeSide) ?: p.leftKnee ?: p.rightKnee
+            val ankle = p.ankle(activeSide) ?: p.leftAnkle ?: p.rightAnkle
+
+            if (hip != null && shoulder != null) {
+                val lean = GeometryUtils.angleFromVerticalUpDeg(hip, shoulder, aspectRatio)
+                if (lean > maxTorsoLean) maxTorsoLean = lean
+                if (abs(timestampsUs[i] - turnTs) <= BOTTOM_WINDOW_HALF_US) bottomLeans += lean
+            }
+            if (hip != null && knee != null && ankle != null) {
+                val kneeAng = GeometryUtils.jointAngleDeg(hip, knee, ankle, aspectRatio)
+                if (kneeAng < minKneeDeg) minKneeDeg = kneeAng
+            }
+        }
+
+        val isProfile = cameraView == CameraView.PROFILE
+        val bottomTorsoLean = if (bottomLeans.isNotEmpty()) {
+            bottomLeans.sorted()[bottomLeans.size / 2]
+        } else 0f
+        val earlyAscentEnd = min(seg.endIdx, seg.turnaroundIdx + max(2, (seg.endIdx - seg.turnaroundIdx) / 2))
+        var maxEarlyAscentLean = bottomTorsoLean
+        for (i in seg.turnaroundIdx..earlyAscentEnd) {
+            val p = smoothedPoses[i] ?: continue
+            val shoulder = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
+            val hip = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
+            if (shoulder != null && hip != null) {
+                val lean = GeometryUtils.angleFromVerticalUpDeg(hip, shoulder, aspectRatio)
+                if (lean > maxEarlyAscentLean) maxEarlyAscentLean = lean
+            }
+        }
+        val hipRiseBeforeShoulders = isProfile &&
+            maxEarlyAscentLean >= 38f &&
+            (maxEarlyAscentLean - bottomTorsoLean) >= 12f
+
+        val kneeValue = if (minKneeDeg.isFinite()) minKneeDeg else null
+        var verdict = Verdict.GOOD_LIFT
+
+        if (isProfile && maxTorsoLean > 52f) {
+            if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+            issues += texts.get("fb_squat_torso_lean", maxTorsoLean.toInt())
+        }
+        if (hipRiseBeforeShoulders) {
+            if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+            issues += texts.get("fb_squat_good_morning")
+        }
+
+        when (cameraView) {
+            CameraView.FRONT -> {
+                if (common.totalDriftCm > 9.5f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += texts.get("fb_squat_lateral_shift", BiomechanicsCommon.fmt1(common.totalDriftCm))
+                } else if (common.totalDriftCm in 0.1f..6.0f) {
+                    highlights += texts.get("fb_squat_symmetrical_bar", BiomechanicsCommon.fmt1(common.totalDriftCm))
+                }
+            }
+            CameraView.PROFILE -> {
+                if (common.maxFwdCm > 8.5f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += texts.get("fb_squat_forward_drift", BiomechanicsCommon.fmt1(common.maxFwdCm))
+                } else if (common.totalDriftCm in 0.1f..6.5f) {
+                    highlights += texts.get("fb_squat_vertical_bar", BiomechanicsCommon.fmt1(common.totalDriftCm))
+                }
+            }
+            CameraView.OBLIQUE_3Q -> {
+                if (common.totalDriftCm > 18.0f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += texts.get("fb_squat_large_shift", BiomechanicsCommon.fmt1(common.totalDriftCm))
+                }
+            }
+        }
+
+        val goodDepthCutoff = if (strictIpf) -2.0f else 0.0f
+        val borderlineCutoff = if (strictIpf) 2.5f else 4.5f
+
+        if (depthValue == null) {
+            if (verdict != Verdict.NO_LIFT) verdict = Verdict.INSUFFICIENT_DATA
+            issues.add(0, texts.get("fb_squat_depth_unmeasurable"))
+        } else {
+            val dStr = BiomechanicsCommon.formatSignedDeg(depthValue)
+            when {
+                depthValue <= goodDepthCutoff -> {
+                    highlights += texts.get("fb_squat_solid_depth", dStr)
+                }
+                depthValue <= borderlineCutoff -> {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += texts.get("fb_squat_borderline_depth", dStr)
+                }
+                else -> {
+                    verdict = Verdict.NO_LIFT
+                    issues += texts.get("fb_squat_high", dStr)
+                }
+            }
+        }
+
+        return RepMetrics(
+            repNumber = seg.repNumber,
+            startFrameIdx = seg.startIdx,
+            turnaroundFrameIdx = seg.turnaroundIdx,
+            endFrameIdx = seg.endIdx,
+            startTimeSec = common.startTimeSec,
+            endTimeSec = common.endTimeSec,
+            eccentricDurationSec = common.eccentricSec,
+            pauseDurationSec = common.pauseDurationSec,
+            concentricDurationSec = common.concentricSec,
+            peakConcentricVelocityMps = common.peakConcentricVel,
+            meanConcentricVelocityMps = common.meanConcentricVel,
+            romCm = common.romCm,
+            maxForwardDriftCm = common.maxFwdCm,
+            maxBackwardDriftCm = common.maxBackCm,
+            totalHorizontalDriftCm = common.totalDriftCm,
+            squatDepthDeg = depthValue,
+            maxTorsoLeanDeg = if (isProfile && maxTorsoLean > 0f) maxTorsoLean else null,
+            minKneeAngleDeg = kneeValue,
+            hipRiseBeforeShoulders = hipRiseBeforeShoulders,
+            verdict = verdict,
+            issues = issues,
+            highlights = highlights
+        )
+    }
+
+    private fun computeSymmetricOrSideDepth(
+        pose: PoseLandmarks,
+        activeSide: BodySide,
+        cameraView: CameraView,
+        aspectRatio: Float,
+        calibratedFemurNormY: Float
+    ): Float? {
+        val leftDepth = if (pose.leftHip != null && pose.leftKnee != null) {
+            GeometryUtils.squatHipToParallelSignedDeg(pose.leftHip, pose.leftKnee, aspectRatio, calibratedFemurNormY)
+        } else null
+        val rightDepth = if (pose.rightHip != null && pose.rightKnee != null) {
+            GeometryUtils.squatHipToParallelSignedDeg(pose.rightHip, pose.rightKnee, aspectRatio, calibratedFemurNormY)
+        } else null
+
+        if (leftDepth != null && rightDepth != null) {
+            val dxL = abs((pose.leftHip!!.x - pose.leftKnee!!.x) * aspectRatio)
+            val dxR = abs((pose.rightHip!!.x - pose.rightKnee!!.x) * aspectRatio)
+            val maxDx = max(dxL, dxR)
+            val minDx = min(dxL, dxR)
+            if (cameraView == CameraView.FRONT && maxDx > 1e-4f && minDx >= maxDx * 0.45f && abs(leftDepth - rightDepth) <= 15f) {
+                return (leftDepth + rightDepth) * 0.5f
+            }
+            if (dxL > dxR * 1.6f) return leftDepth
+            if (dxR > dxL * 1.6f) return rightDepth
+            if (cameraView != CameraView.PROFILE && abs(leftDepth - rightDepth) <= 15f) {
+                return (leftDepth + rightDepth) * 0.5f
+            }
+        }
+        return if (activeSide == BodySide.LEFT) leftDepth ?: rightDepth else rightDepth ?: leftDepth
+    }
+
+    private fun measureInRepDepth(
+        rawPoses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
+        frameIdx: Int,
+        repStartIdx: Int,
+        repEndIdx: Int,
+        activeSide: BodySide,
+        cameraView: CameraView,
+        aspectRatio: Float,
+        calibratedFemurNormY: Float
+    ): DepthSample? {
+        fun measureSide(side: BodySide): Pair<DepthSample, Float>? {
+            val pose = rawPoses[frameIdx] ?: return null
+            val hip = pose.hip(side) ?: return null
+            val directKnee = pose.knee(side)
+            if (directKnee != null) {
+                val deg = GeometryUtils.squatHipToParallelSignedDeg(hip, directKnee, aspectRatio, calibratedFemurNormY)
+                val dx = abs((hip.x - directKnee.x) * aspectRatio)
+                return DepthSample(deg, directlyObserved = true) to dx
+            }
+            val interpKnee = interpolateKneeInRep(
+                rawPoses, timestampsUs, frameIdx, repStartIdx, repEndIdx, side, MAX_IN_REP_KNEE_GAP_US
+            ) ?: return null
+            val deg = GeometryUtils.squatHipToParallelSignedDeg(hip, interpKnee, aspectRatio, calibratedFemurNormY)
+            val dx = abs((hip.x - interpKnee.x) * aspectRatio)
+            return DepthSample(deg, directlyObserved = false) to dx
+        }
+
+        val leftPair = measureSide(BodySide.LEFT)
+        val rightPair = measureSide(BodySide.RIGHT)
+
+        if (leftPair != null && rightPair != null) {
+            val (left, dxL) = leftPair
+            val (right, dxR) = rightPair
+            val maxDx = max(dxL, dxR)
+            val minDx = min(dxL, dxR)
+            if (cameraView == CameraView.FRONT && maxDx > 1e-4f && minDx >= maxDx * 0.45f && abs(left.deg - right.deg) <= 15f) {
+                return DepthSample((left.deg + right.deg) * 0.5f, left.directlyObserved && right.directlyObserved)
+            }
+            if (dxL > dxR * 1.6f) return left
+            if (dxR > dxL * 1.6f) return right
+            if (cameraView != CameraView.PROFILE && abs(left.deg - right.deg) <= 15f) {
+                return DepthSample((left.deg + right.deg) * 0.5f, left.directlyObserved && right.directlyObserved)
+            }
+        }
+        return if (activeSide == BodySide.LEFT) leftPair?.first ?: rightPair?.first else rightPair?.first ?: leftPair?.first
+    }
+
+    private fun interpolateKneeInRep(
+        rawPoses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
+        frameIdx: Int,
+        repStartIdx: Int,
+        repEndIdx: Int,
+        side: BodySide,
+        maxGapUs: Long
+    ): Point2D? {
+        var lo = frameIdx - 1
+        while (lo >= repStartIdx && rawPoses[lo]?.knee(side) == null) lo--
+        if (lo < repStartIdx) return null
+
+        var hi = frameIdx + 1
+        while (hi <= repEndIdx && rawPoses[hi]?.knee(side) == null) hi++
+        if (hi > repEndIdx) return null
+
+        val spanUs = timestampsUs[hi] - timestampsUs[lo]
+        if (spanUs <= 0L || spanUs > maxGapUs) return null
+
+        val kLo = rawPoses[lo]?.knee(side) ?: return null
+        val kHi = rawPoses[hi]?.knee(side) ?: return null
+        val t = ((timestampsUs[frameIdx] - timestampsUs[lo]).toFloat() / spanUs.toFloat()).coerceIn(0f, 1f)
+        return Point2D(
+            x = kLo.x + (kHi.x - kLo.x) * t,
+            y = kLo.y + (kHi.y - kLo.y) * t,
+            confidence = min(kLo.confidence, kHi.confidence) * 0.85f
+        )
+    }
+}
