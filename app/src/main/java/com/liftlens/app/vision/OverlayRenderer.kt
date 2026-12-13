@@ -77,6 +77,18 @@ class OverlayRenderer(
         style = Paint.Style.FILL
     }
 
+    private val anchorGreenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(74, 222, 128)
+        strokeWidth = 5.0f * scale
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    private val anchorGreenFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(74, 222, 128)
+        style = Paint.Style.FILL
+    }
+
     private val barSpanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(195, 224, 242, 254)
         strokeWidth = 4.5f * scale
@@ -385,10 +397,25 @@ class OverlayRenderer(
             if (shoulder != null) drawJointDot(canvas, shoulder, 8.0f * scale, jointFillPaint)
             if (elbow != null) drawJointDot(canvas, elbow, 10.0f * scale, elbowJointFillPaint)
             if (wrist != null) drawJointDot(canvas, wrist, 8.5f * scale, jointFillPaint)
+            val hip = pose.hip(active) ?: pose.leftHip ?: pose.rightHip
+            if (hip != null) {
+                val hx = hip.x * width; val hy = hip.y * height; val hw = 26f * scale
+                canvas.drawLine(hx - hw, hy, hx + hw, hy, boneCasingPaint)
+                canvas.drawLine(hx - hw, hy, hx + hw, hy, anchorGreenPaint)
+                drawJointDot(canvas, hip, 6.0f * scale, anchorGreenFillPaint)
+            }
+            val ankle = pose.ankle(active) ?: pose.leftAnkle ?: pose.rightAnkle
+            if (ankle != null) {
+                val ax = ankle.x * width; val ay = ankle.y * height; val fw = 20f * scale
+                canvas.drawLine(ax - fw, ay, ax + fw, ay, boneCasingPaint)
+                canvas.drawLine(ax - fw, ay, ax + fw, ay, anchorGreenPaint)
+                drawJointDot(canvas, ankle, 5.5f * scale, anchorGreenFillPaint)
+            }
             return
         }
 
-        // Front / 3/4 view: highlight ONLY clean forearms, elbows, wrists & barbell span (never draw into shorts/legs)
+        // Front / 3/4 view: highlight ONLY clean forearms, elbows, wrists, barbell span,
+        // plus calm minimal hip-seat and foot-placement anchors (no noisy leg/torso skeleton).
         val lw = pose.leftWrist
         val rw = pose.rightWrist
         val le = pose.leftElbow
@@ -397,8 +424,8 @@ class OverlayRenderer(
         val leftOk = isValidForearm(le, lw)
         val rightOk = isValidForearm(re, rw)
 
-        // Crisp barbell span connecting both wrists when both are cleanly visible
-        if (leftOk && rightOk && abs(lw!!.y - rw!!.y) <= 0.07f && abs(lw.x - rw.x) >= 0.10f) {
+        // Crisp level barbell span connecting both wrists (reject crooked/diagonal lines)
+        if (leftOk && rightOk && abs(lw!!.y - rw!!.y) <= 0.045f && abs(lw.x - rw.x) >= 0.12f) {
             canvas.drawLine(lw.x * width, lw.y * height, rw.x * width, rw.y * height, boneCasingPaint)
             canvas.drawLine(lw.x * width, lw.y * height, rw.x * width, rw.y * height, barSpanPaint)
         }
@@ -408,8 +435,37 @@ class OverlayRenderer(
             highlightSegmentPaint.color = Color.rgb(34, 211, 238)
             canvas.drawLine(el!!.x * width, el.y * height, wr!!.x * width, wr.y * height, boneCasingPaint)
             canvas.drawLine(el.x * width, el.y * height, wr.x * width, wr.y * height, highlightSegmentPaint)
-            drawJointDot(canvas, el, 10.5f * scale, elbowJointFillPaint)
-            drawJointDot(canvas, wr, 8.5f * scale, jointFillPaint)
+            drawJointDot(canvas, el, 10.0f * scale, elbowJointFillPaint)
+            drawJointDot(canvas, wr, 8.0f * scale, jointFillPaint)
+        }
+
+        // Calm bench-contact hip seat marker (horizontal tick under hip midpoint)
+        val hipCenter = when {
+            pose.leftHip != null && pose.rightHip != null -> Point2D(
+                (pose.leftHip.x + pose.rightHip.x) * 0.5f,
+                (pose.leftHip.y + pose.rightHip.y) * 0.5f,
+                min(pose.leftHip.confidence, pose.rightHip.confidence)
+            )
+            else -> pose.leftHip ?: pose.rightHip
+        }
+        if (hipCenter != null) {
+            val hx = hipCenter.x * width
+            val hy = hipCenter.y * height
+            val halfW = 30f * scale
+            canvas.drawLine(hx - halfW, hy, hx + halfW, hy, boneCasingPaint)
+            canvas.drawLine(hx - halfW, hy, hx + halfW, hy, anchorGreenPaint)
+            drawJointDot(canvas, hipCenter, 6.0f * scale, anchorGreenFillPaint)
+        }
+
+        // Calm foot-placement ground pads (ankle stability markers without drawing tangled leg bones)
+        for (ankle in listOfNotNull(pose.leftAnkle, pose.rightAnkle)) {
+            if (hipCenter != null && ankle.y < hipCenter.y + 0.03f) continue
+            val ax = ankle.x * width
+            val ay = ankle.y * height
+            val halfW = 20f * scale
+            canvas.drawLine(ax - halfW, ay, ax + halfW, ay, boneCasingPaint)
+            canvas.drawLine(ax - halfW, ay, ax + halfW, ay, anchorGreenPaint)
+            drawJointDot(canvas, ankle, 5.5f * scale, anchorGreenFillPaint)
         }
     }
 

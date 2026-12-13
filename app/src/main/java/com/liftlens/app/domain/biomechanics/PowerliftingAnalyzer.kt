@@ -101,16 +101,34 @@ object PowerliftingAnalyzer {
             config.selectedLift
         }
 
-        val cmPerNormY = estimateCmPerNormY(smoothedPoses, activeSide, aspectRatio, config.lifterHeightCm)
+        // For Bench Press, strip physically impossible arm/bar/hip/foot glitches (e.g., wrists
+        // jumping onto shorts/stomach or tilting diagonally) before bar extraction & smooth rendering.
+        val effectiveSubjectPoses = if (detectedLift == LiftType.BENCH) {
+            stabilizeBenchPoses(subjectPoses, isFrontOrOblique)
+        } else {
+            subjectPoses
+        }
+        val effectiveSmoothedPoses = if (detectedLift == LiftType.BENCH) {
+            SignalSmoothing.smoothPoseSequenceByTime(
+                poses = effectiveSubjectPoses,
+                timestampsUs = timestampsUs,
+                radius = 3,
+                maxGapUs = 320_000L
+            )
+        } else {
+            smoothedPoses
+        }
+
+        val cmPerNormY = estimateCmPerNormY(effectiveSmoothedPoses, activeSide, aspectRatio, config.lifterHeightCm)
         val calibratedFemurNormY = (config.lifterHeightCm * 0.245f) / cmPerNormY
 
         // 4. Build bar trajectory with timestamp-bounded gap interpolation (no hold-last-value distortion)
         val stableBenchCenterX = if (detectedLift == LiftType.BENCH && isFrontOrOblique) {
-            estimateStableBenchCenterX(subjectPoses)
+            estimateStableBenchCenterX(effectiveSubjectPoses)
         } else null
         val rawBarPoints = List(n) { i ->
-            val poseAnchor = deriveBarAnchor(subjectPoses[i], detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
-            val refined = if (subjectPoses[i] != null) rawFrames[i].refinedBarPoint else null
+            val poseAnchor = deriveBarAnchor(effectiveSubjectPoses[i], detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
+            val refined = if (effectiveSubjectPoses[i] != null) rawFrames[i].refinedBarPoint else null
             if (refined != null && poseAnchor != null && cameraView == CameraView.PROFILE) {
                 val dist = GeometryUtils.distanceNormY(refined, poseAnchor, aspectRatio)
                 if (dist <= 0.045f) refined else poseAnchor
@@ -204,25 +222,36 @@ object PowerliftingAnalyzer {
                 }
             }
 
-            // For Bench Press, reject sitting up / getting off the bench:
-            // Shoulders stay pinned to the bench throughout a real rep (15th..85th percentile range < 0.085).
+            // For Bench Press, reject sitting up / dismounting / brief rerack bumps:
+            // Shoulders & hips stay anchored on the bench throughout a real rep.
             if (detectedLift == LiftType.BENCH) {
                 val shYs = mutableListOf<Float>()
+                val hpYs = mutableListOf<Float>()
                 for (k in seg.startIdx..seg.endIdx) {
-                    val p = smoothedPoses[k] ?: continue
+                    val p = effectiveSmoothedPoses[k] ?: continue
                     val shY = when {
                         p.leftShoulder != null && p.rightShoulder != null -> (p.leftShoulder.y + p.rightShoulder.y) * 0.5f
                         else -> (p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder)?.y
-                    } ?: continue
-                    shYs += shY
+                    }
+                    if (shY != null) shYs += shY
+                    val hpY = when {
+                        p.leftHip != null && p.rightHip != null -> (p.leftHip.y + p.rightHip.y) * 0.5f
+                        else -> (p.hip(activeSide) ?: p.leftHip ?: p.rightHip)?.y
+                    }
+                    if (hpY != null) hpYs += hpY
                 }
-                val shRange = if (shYs.size >= 4) {
-                    shYs.sort()
-                    val lo = shYs[(shYs.size * 0.15f).toInt().coerceIn(0, shYs.lastIndex)]
-                    val hi = shYs[(shYs.size * 0.85f).toInt().coerceIn(0, shYs.lastIndex)]
-                    hi - lo
-                } else 0f
-                if (shRange > 0.085f) continue
+                fun robustRange(list: MutableList<Float>): Float {
+                    if (list.size < 4) return 0f
+                    list.sort()
+                    val lo = list[(list.size * 0.15f).toInt().coerceIn(0, list.lastIndex)]
+                    val hi = list[(list.size * 0.85f).toInt().coerceIn(0, list.lastIndex)]
+                    return hi - lo
+                }
+                if (robustRange(shYs) > 0.085f) continue
+                if (robustRange(hpYs) > 0.095f) continue
+                val segDurSec = (timestampsUs[seg.endIdx] - timestampsUs[seg.startIdx]) / 1_000_000f
+                val pauseSecCheck = (timestampsUs[seg.pauseEndIdx] - timestampsUs[seg.pauseStartIdx]) / 1_000_000f
+                if (segDurSec < 0.95f && pauseSecCheck < 0.05f) continue
             }
 
             val assignedNumber = repMetricsList.size + 1
@@ -231,8 +260,8 @@ object PowerliftingAnalyzer {
             val repMetrics = analyzeSingleRep(
                 liftType = detectedLift,
                 seg = numberedSeg,
-                rawSubjectPoses = subjectPoses,
-                smoothedPoses = smoothedPoses,
+                rawSubjectPoses = effectiveSubjectPoses,
+                smoothedPoses = effectiveSmoothedPoses,
                 barPoints = smoothedBarPoints,
                 timestampsUs = timestampsUs,
                 velSeries = velSeries,
@@ -276,7 +305,7 @@ object PowerliftingAnalyzer {
         }
 
         val analyzedFrames = List(n) { i ->
-            val pose = smoothedPoses[i]
+            val pose = effectiveSmoothedPoses[i]
             val bar = smoothedBarPoints[i]
             val angles = computeFrameAngles(pose, detectedLift, activeSide, cameraView, aspectRatio, calibratedFemurNormY)
             val driftCm = if (bar != null) {
@@ -536,6 +565,149 @@ object PowerliftingAnalyzer {
             leftDepth ?: rightDepth
         } else {
             rightDepth ?: leftDepth
+        }
+    }
+
+    /**
+     * Kinematic outlier filter for Bench Press:
+     * - Locks clip-level grip anchors (left/right wrist X and barbell Y envelope) from clean paired frames.
+     * - Strips wrists/elbows that jump onto the stomach/groin or tilt diagonally off the rigid barbell.
+     * - Strips teleporting hip/ankle outliers while preserving real 4–10 cm hip-lift or foot-slide motion.
+     */
+    private fun stabilizeBenchPoses(
+        poses: List<PoseLandmarks?>,
+        isFrontOrOblique: Boolean
+    ): List<PoseLandmarks?> {
+        val lwXs = mutableListOf<Float>()
+        val rwXs = mutableListOf<Float>()
+        val barYs = mutableListOf<Float>()
+        val lhXs = mutableListOf<Float>(); val lhYs = mutableListOf<Float>()
+        val rhXs = mutableListOf<Float>(); val rhYs = mutableListOf<Float>()
+        val laXs = mutableListOf<Float>(); val laYs = mutableListOf<Float>()
+        val raXs = mutableListOf<Float>(); val raYs = mutableListOf<Float>()
+
+        for (p in poses) {
+            if (p == null) continue
+            val lw = p.leftWrist
+            val rw = p.rightWrist
+            val le = p.leftElbow
+            val re = p.rightElbow
+            val shY = listOfNotNull(p.leftShoulder?.y, p.rightShoulder?.y).minOrNull()
+            if (isFrontOrOblique) {
+                if (lw != null && rw != null &&
+                    (shY == null || (lw.y < shY - 0.01f && rw.y < shY - 0.01f)) &&
+                    abs(lw.x - rw.x) >= 0.14f &&
+                    abs(lw.y - rw.y) <= 0.045f &&
+                    (le == null || lw.y <= le.y + 0.025f) &&
+                    (re == null || rw.y <= re.y + 0.025f)
+                ) {
+                    lwXs += lw.x
+                    rwXs += rw.x
+                    barYs += (lw.y + rw.y) * 0.5f
+                }
+            } else {
+                val w = lw ?: rw
+                val e = if (lw != null) le else re
+                if (w != null && (shY == null || w.y <= shY + 0.05f) && (e == null || w.y <= e.y + 0.025f)) {
+                    barYs += w.y
+                }
+            }
+            p.leftHip?.let { lhXs += it.x; lhYs += it.y }
+            p.rightHip?.let { rhXs += it.x; rhYs += it.y }
+            p.leftAnkle?.let { laXs += it.x; laYs += it.y }
+            p.rightAnkle?.let { raXs += it.x; raYs += it.y }
+        }
+
+        fun medianOf(list: MutableList<Float>): Float? {
+            if (list.size < 3) return null
+            list.sort()
+            return list[list.size / 2]
+        }
+
+        val lwAnchorX = medianOf(lwXs)
+        val rwAnchorX = medianOf(rwXs)
+        barYs.sort()
+        val barTopY = if (barYs.size >= 3) barYs[(barYs.size * 0.12f).toInt().coerceIn(0, barYs.lastIndex)] else null
+        val barBotY = if (barYs.size >= 3) barYs[(barYs.size * 0.96f).toInt().coerceIn(0, barYs.lastIndex)] else null
+
+        val lhMedX = medianOf(lhXs); val lhMedY = medianOf(lhYs)
+        val rhMedX = medianOf(rhXs); val rhMedY = medianOf(rhYs)
+        val laMedX = medianOf(laXs)
+        val raMedX = medianOf(raXs)
+        // Use 75th-percentile Y (floor-level) for ankles so clipped/shin outliers don't pull the anchor up
+        fun p75Of(list: MutableList<Float>): Float? {
+            if (list.size < 3) return null
+            list.sort()
+            return list[(list.size * 0.75f).toInt().coerceIn(0, list.lastIndex)]
+        }
+        val laFloorY = p75Of(laYs)
+        val raFloorY = p75Of(raYs)
+
+        fun keepNear(pt: Point2D?, mx: Float?, my: Float?, tolX: Float, tolY: Float): Point2D? {
+            if (pt == null) return null
+            if (mx != null && abs(pt.x - mx) > tolX) return null
+            if (my != null && abs(pt.y - my) > tolY) return null
+            return pt
+        }
+
+        return poses.map { p ->
+            if (p == null) return@map null
+            val shY = listOfNotNull(p.leftShoulder?.y, p.rightShoulder?.y).minOrNull()
+
+            var lw = p.leftWrist
+            var rw = p.rightWrist
+            var le = p.leftElbow
+            var re = p.rightElbow
+
+            // Enforce rigid-barbell & grip-anchor envelope for wrists
+            fun filterWrist(w: Point2D?, anchorX: Float?, elbow: Point2D?): Point2D? {
+                if (w == null) return null
+                if (isFrontOrOblique && anchorX != null && abs(w.x - anchorX) > 0.065f) return null
+                if (barTopY != null && barBotY != null) {
+                    if (w.y < barTopY - 0.055f || w.y > barBotY + 0.055f) return null
+                }
+                if (isFrontOrOblique && shY != null && w.y > shY - 0.01f) return null
+                if (elbow != null && w.y > elbow.y + 0.025f) return null
+                return w
+            }
+
+            lw = filterWrist(lw, lwAnchorX, le)
+            rw = filterWrist(rw, rwAnchorX, re)
+
+            // Rigid steel bar invariant: if both wrists survive in front view but differ vertically by > 0.04,
+            // drop the lower (glitched/slipped-down-forearm) wrist so the bar line never tilts diagonally.
+            if (isFrontOrOblique && lw != null && rw != null && abs(lw.y - rw.y) > 0.04f) {
+                if (lw.y > rw.y) lw = null else rw = null
+            }
+
+            fun filterElbow(e: Point2D?, anchorX: Float?, wrist: Point2D?): Point2D? {
+                if (e == null) return null
+                if (isFrontOrOblique && anchorX != null && abs(e.x - anchorX) > 0.10f) return null
+                if (barTopY != null && barBotY != null) {
+                    if (e.y < barTopY - 0.01f || e.y > barBotY + 0.15f) return null
+                }
+                if (wrist != null && e.y < wrist.y - 0.025f) return null
+                return e
+            }
+
+            le = filterElbow(le, lwAnchorX, lw)
+            re = filterElbow(re, rwAnchorX, rw)
+
+            val lh = keepNear(p.leftHip, lhMedX, lhMedY, 0.09f, 0.09f)
+            val rh = keepNear(p.rightHip, rhMedX, rhMedY, 0.09f, 0.09f)
+            val la = keepNear(p.leftAnkle, laMedX, laFloorY, 0.07f, 0.055f)
+            val ra = keepNear(p.rightAnkle, raMedX, raFloorY, 0.07f, 0.055f)
+
+            p.copy(
+                leftElbow = le,
+                rightElbow = re,
+                leftWrist = lw,
+                rightWrist = rw,
+                leftHip = lh,
+                rightHip = rh,
+                leftAnkle = la,
+                rightAnkle = ra
+            )
         }
     }
 
@@ -1290,6 +1462,81 @@ object PowerliftingAnalyzer {
                 AppLanguage.EN -> "Forearm off vertical by ${bottomForearmDev.toInt()}° at chest"
                 AppLanguage.DE -> "Unterarm im unteren Punkt um ${bottomForearmDev.toInt()}° aus der Vertikalen"
                 AppLanguage.RU -> "Предплечье завалено от вертикали на ${bottomForearmDev.toInt()}° в нижней точке"
+            }
+        }
+
+        // Hip / glute contact on bench check (IPF rule: glutes must stay in contact with the bench)
+        val repHipYs = mutableListOf<Float>()
+        for (i in seg.startIdx..seg.endIdx) {
+            val p = poses[i] ?: continue
+            val hy = when {
+                p.leftHip != null && p.rightHip != null -> (p.leftHip.y + p.rightHip.y) * 0.5f
+                else -> (p.hip(activeSide) ?: p.leftHip ?: p.rightHip)?.y
+            } ?: continue
+            repHipYs += hy
+        }
+        if (repHipYs.size >= 6) {
+            val baseEnd = min(repHipYs.size - 1, 3)
+            val startHips = repHipYs.subList(0, baseEnd + 1).sorted()
+            val baseHipY = startHips[startHips.size / 2]
+            // Use 10th-percentile (robust minimum Y = highest vertical hip position) to ignore 1-frame noise
+            val sortedHips = repHipYs.sorted()
+            val peakHighHipY = sortedHips[(sortedHips.size * 0.10f).toInt().coerceIn(0, sortedHips.lastIndex)]
+            val hipLiftNormY = (baseHipY - peakHighHipY).coerceAtLeast(0f)
+            val hipLiftCm = hipLiftNormY * cmPerNormY
+            if (hipLiftCm >= 6.5f && hipLiftNormY >= 0.045f) {
+                verdict = if (strictIpf) Verdict.NO_LIFT else if (verdict == Verdict.GOOD_LIFT) Verdict.BORDERLINE else verdict
+                issues += when (lang) {
+                    AppLanguage.EN -> "Hips lifted off the bench during press (~${fmt1(hipLiftCm)} cm)"
+                    AppLanguage.DE -> "Gesäß hebt beim Drücken von der Bank ab (~${fmt1(hipLiftCm)} cm)"
+                    AppLanguage.RU -> "Отрыв таза от лавки во время жима (~${fmt1(hipLiftCm)} см)"
+                }
+            } else if (hipLiftNormY <= 0.025f) {
+                highlights += when (lang) {
+                    AppLanguage.EN -> "Glutes stay planted on the bench"
+                    AppLanguage.DE -> "Gesäß bleibt sauber auf der Bank"
+                    AppLanguage.RU -> "Таз стабильно прижат к лавке"
+                }
+            }
+        }
+
+        // Foot placement stability check (IPF rule: feet must stay planted without shifting/lifting)
+        fun measureFootShiftNormY(selector: (PoseLandmarks) -> Point2D?): Float? {
+            val pts = mutableListOf<Point2D>()
+            val endCheck = (seg.endIdx - 2).coerceAtLeast(seg.startIdx)
+            for (i in seg.startIdx..endCheck) {
+                val pt = poses[i]?.let(selector) ?: continue
+                pts += pt
+            }
+            if (pts.size < 6) return null
+            val bx = pts.take(4).map { it.x }.sorted()[min(3, pts.size - 1) / 2]
+            val by = pts.take(4).map { it.y }.sorted()[min(3, pts.size - 1) / 2]
+            val dists = pts.map {
+                GeometryUtils.distanceNormY(it, Point2D(bx, by, 1f), aspectRatio)
+            }.sorted()
+            // 90th-percentile shift rejects isolated 1-frame spikes
+            return dists[(dists.size * 0.90f).toInt().coerceIn(0, dists.lastIndex)]
+        }
+        val footNormShifts = listOfNotNull(
+            measureFootShiftNormY { it.leftAnkle },
+            measureFootShiftNormY { it.rightAnkle }
+        )
+        if (footNormShifts.isNotEmpty()) {
+            val maxNormShift = footNormShifts.max()
+            val maxFootShiftCm = maxNormShift * cmPerNormY
+            if (maxFootShiftCm >= 7.5f && maxNormShift >= 0.055f) {
+                if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                issues += when (lang) {
+                    AppLanguage.EN -> "Foot movement / heel lift during press (~${fmt1(maxFootShiftCm)} cm)"
+                    AppLanguage.DE -> "Füße bewegen sich / Fersen heben ab (~${fmt1(maxFootShiftCm)} cm)"
+                    AppLanguage.RU -> "Смещение стоп / отрыв пяток во время жима (~${fmt1(maxFootShiftCm)} см)"
+                }
+            } else if (maxNormShift <= 0.025f) {
+                highlights += when (lang) {
+                    AppLanguage.EN -> "Stable foot placement"
+                    AppLanguage.DE -> "Stabiler Stand der Füße"
+                    AppLanguage.RU -> "Уверенная постановка стоп"
+                }
             }
         }
 

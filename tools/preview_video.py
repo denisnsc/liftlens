@@ -190,10 +190,21 @@ def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
                     r2 = det_roi.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
                     if r2.pose_landmarks:
                         p2 = to_dict(r2.pose_landmarks[0], rx0, ry0, rx1 - rx0, ry1 - ry0, sw, sh, bench_arm_presence=is_bench)
+                        # Upper-body bench crop clips legs/feet -> never emit hallucinated knees/ankles from it
+                        if is_bench:
+                            for lk in ["leftAnkle", "rightAnkle", "leftHeel", "rightHeel", "leftFootIndex", "rightFootIndex", "leftKnee", "rightKnee"]:
+                                p2.pop(lk, None)
                         cx2 = torso_cx(p2)
                         if cx2 is not None and abs(cx2 - locked_cx) <= 0.18:
-                            if jumped or bench_arm_score(p2) > bench_arm_score(p):
+                            if jumped:
                                 p, cx = p2, cx2
+                            elif bench_arm_score(p2) > bench_arm_score(p):
+                                # Merge clean upper-body ROI arms with full-frame unclipped hips & feet
+                                merged = dict(p) if p else {}
+                                for ak in ARM_KEYS:
+                                    if ak in p2:
+                                        merged[ak] = p2[ak]
+                                p, cx = merged, torso_cx(merged) or cx2
 
             if p and cx is not None:
                 if locked_cx is None:
@@ -364,18 +375,55 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                             jdot(el, max(6, int(10 * sc)), (250, 204, 21, 245))
                         if wr:
                             jdot(wr, max(5, int(8.5 * sc)), (34, 211, 238, 245))
+                        hip_p = pose.get(f"{s_pref}Hip") or pose.get("leftHip") or pose.get("rightHip")
+                        if hip_p:
+                            hx, hy = hip_p[0] * out_w, hip_p[1] * out_h
+                            hw = 26 * sc
+                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
+                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
+                            jdot(hip_p, max(4, int(6 * sc)), (74, 222, 128, 240))
+                        ank_p = pose.get(f"{s_pref}Ankle") or pose.get("leftAnkle") or pose.get("rightAnkle")
+                        if ank_p:
+                            ax, ay = ank_p[0] * out_w, ank_p[1] * out_h
+                            fw_pad = 20 * sc
+                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
+                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
+                            jdot(ank_p, max(4, int(5.5 * sc)), (74, 222, 128, 240))
                     else:
                         lw, rw = pose.get("leftWrist"), pose.get("rightWrist")
                         le, re = pose.get("leftElbow"), pose.get("rightElbow")
                         l_ok, r_ok = valid_forearm(le, lw), valid_forearm(re, rw)
-                        if l_ok and r_ok and abs(lw[1] - rw[1]) <= 0.07 and abs(lw[0] - rw[0]) >= 0.10:
+                        if l_ok and r_ok and abs(lw[1] - rw[1]) <= 0.045 and abs(lw[0] - rw[0]) >= 0.12:
                             bone(lw, rw, (224, 242, 254, 195), max(3, int(4.5 * sc)))
                         for el, wr in [(le, lw), (re, rw)]:
                             if not valid_forearm(el, wr):
                                 continue
                             bone(el, wr, (34, 211, 238, 245), max(4, int(8.5 * sc)))
-                            jdot(el, max(6, int(10.5 * sc)), (250, 204, 21, 245))
-                            jdot(wr, max(5, int(8.5 * sc)), (34, 211, 238, 245))
+                            jdot(el, max(6, int(10.0 * sc)), (250, 204, 21, 245))
+                            jdot(wr, max(5, int(8.0 * sc)), (34, 211, 238, 245))
+
+                        # Calm hip-contact bench-seat tick
+                        lh, rh = pose.get("leftHip"), pose.get("rightHip")
+                        hip_c = ((lh[0] + rh[0]) * 0.5, (lh[1] + rh[1]) * 0.5) if (lh and rh) else (lh or rh)
+                        if hip_c:
+                            hx, hy = hip_c[0] * out_w, hip_c[1] * out_h
+                            hw = 30 * sc
+                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
+                            draw.line([(hx - hw, hy), (hx + hw, hy)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
+                            jdot(hip_c, max(4, int(6 * sc)), (74, 222, 128, 240))
+
+                        # Calm foot-placement ground pads
+                        for ak in ["leftAnkle", "rightAnkle"]:
+                            ank = pose.get(ak)
+                            if not ank:
+                                continue
+                            if hip_c and ank[1] < hip_c[1] + 0.03:
+                                continue
+                            ax, ay = ank[0] * out_w, ank[1] * out_h
+                            fw_pad = 20 * sc
+                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(10, 14, 20, 185), width=max(4, int(9 * sc)))
+                            draw.line([(ax - fw_pad, ay), (ax + fw_pad, ay)], fill=(74, 222, 128, 235), width=max(3, int(5 * sc)))
+                            jdot(ank, max(4, int(5.5 * sc)), (74, 222, 128, 240))
                 else:
                     def bone_k(k1, k2, col, w_px):
                         if k1 in pose and k2 in pose:

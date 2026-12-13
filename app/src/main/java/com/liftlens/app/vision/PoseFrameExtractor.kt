@@ -259,8 +259,20 @@ object PoseFrameExtractor {
                                         }
                                         val roiCx = torsoCenterX(roiLandmarks)
                                         if (roiCx != null && anchorX != null && abs(roiCx - anchorX) <= 0.18f) {
-                                            if (jumpedToSpotter || benchArmScore(roiLandmarks) > benchArmScore(landmarks)) {
-                                                landmarks = roiLandmarks
+                                            val cleanRoi = if (selectedLift == LiftType.BENCH && roiLandmarks != null) {
+                                                // Upper-body bench crop clips the legs/feet -> never emit hallucinated knees/ankles from it
+                                                roiLandmarks.copy(
+                                                    leftKnee = null, rightKnee = null,
+                                                    leftAnkle = null, rightAnkle = null,
+                                                    leftHeel = null, rightHeel = null,
+                                                    leftFootIndex = null, rightFootIndex = null
+                                                )
+                                            } else roiLandmarks
+                                            if (jumpedToSpotter) {
+                                                landmarks = cleanRoi
+                                            } else if (benchArmScore(cleanRoi) > benchArmScore(landmarks)) {
+                                                // Merge clean upper-body ROI arms with full-frame unclipped hips & feet
+                                                landmarks = mergeBenchUpperArms(base = landmarks, upper = cleanRoi)
                                             }
                                         }
                                     }
@@ -336,6 +348,19 @@ object PoseFrameExtractor {
             runCatching { poseDetector.close() }
             runCatching { roiFallbackDetector.close() }
         }
+    }
+
+    private fun mergeBenchUpperArms(base: PoseLandmarks?, upper: PoseLandmarks?): PoseLandmarks? {
+        if (upper == null) return base
+        if (base == null) return upper
+        return base.copy(
+            leftShoulder = upper.leftShoulder ?: base.leftShoulder,
+            rightShoulder = upper.rightShoulder ?: base.rightShoulder,
+            leftElbow = upper.leftElbow ?: base.leftElbow,
+            rightElbow = upper.rightElbow ?: base.rightElbow,
+            leftWrist = upper.leftWrist ?: base.leftWrist,
+            rightWrist = upper.rightWrist ?: base.rightWrist
+        )
     }
 
     private fun hasCompleteBenchArms(pose: PoseLandmarks?): Boolean {
