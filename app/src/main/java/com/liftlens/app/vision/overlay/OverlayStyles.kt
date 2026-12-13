@@ -9,7 +9,9 @@ import android.graphics.Typeface
 import com.liftlens.app.domain.model.BodySide
 import com.liftlens.app.domain.model.MovementPhase
 import com.liftlens.app.domain.model.Point2D
+import com.liftlens.app.domain.model.Point3D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import kotlin.math.atan2
 import kotlin.math.min
 
@@ -39,6 +41,24 @@ internal class OverlayStyles(val width: Int, val height: Int) {
         strokeWidth = 3.6f * scale
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
+    }
+
+    val bonePaintOccluded = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(90, 148, 163, 184)
+        strokeWidth = 3.0f * scale
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        pathEffect = DashPathEffect(floatArrayOf(8f * scale, 8f * scale), 0f)
+    }
+
+    val ipfCreaseFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(52, 211, 153)
+        style = Paint.Style.FILL
+    }
+
+    val ipfPatellaFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(250, 204, 21)
+        style = Paint.Style.FILL
     }
 
     val highlightSegmentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -169,20 +189,28 @@ internal class OverlayStyles(val width: Int, val height: Int) {
         canvas.drawLine(x1, y1, x2, y2, paint)
     }
 
-    fun drawFullBodySkeleton(canvas: Canvas, pose: PoseLandmarks, active: BodySide) {
+    fun drawFullBodySkeleton(
+        canvas: Canvas,
+        pose: PoseLandmarks,
+        active: BodySide,
+        pose3d: PoseLandmarks3D? = null
+    ) {
         val far = if (active == BodySide.LEFT) BodySide.RIGHT else BodySide.LEFT
         drawBone(canvas, pose.leftShoulder, pose.rightShoulder, bonePaintFar, withCasing = false)
         drawBone(canvas, pose.leftHip, pose.rightHip, bonePaintFar, withCasing = false)
-        drawSideBones(canvas, pose, far, bonePaintFar, drawJoints = false)
-        drawSideBones(canvas, pose, active, bonePaintActive, drawJoints = true)
+        drawSideBones(canvas, pose, far, bonePaintFar, drawJoints = false, pose3d = pose3d)
+        drawSideBones(canvas, pose, active, bonePaintActive, drawJoints = true, pose3d = pose3d)
     }
+
+    private fun isOccluded(pt3: Point3D?): Boolean = pt3 != null && !pt3.isReliable()
 
     private fun drawSideBones(
         canvas: Canvas,
         pose: PoseLandmarks,
         side: BodySide,
         paint: Paint,
-        drawJoints: Boolean
+        drawJoints: Boolean,
+        pose3d: PoseLandmarks3D? = null
     ) {
         val shoulder = pose.shoulder(side)
         val elbow = pose.elbow(side)
@@ -193,17 +221,42 @@ internal class OverlayStyles(val width: Int, val height: Int) {
         val heel = pose.heel(side)
         val toe = pose.footIndex(side)
 
-        drawBone(canvas, shoulder, elbow, paint, drawJoints)
-        drawBone(canvas, elbow, wrist, paint, drawJoints)
-        drawBone(canvas, shoulder, hip, paint, drawJoints)
-        drawBone(canvas, hip, knee, paint, drawJoints)
-        drawBone(canvas, knee, ankle, paint, drawJoints)
-        drawBone(canvas, ankle, heel, paint, drawJoints)
-        drawBone(canvas, heel, toe, paint, drawJoints)
+        val shOcc = isOccluded(pose3d?.shoulder(side))
+        val elOcc = isOccluded(pose3d?.elbow(side))
+        val wrOcc = isOccluded(pose3d?.wrist(side))
+        val hpOcc = isOccluded(pose3d?.hip(side))
+        val knOcc = isOccluded(pose3d?.knee(side))
+        val anOcc = isOccluded(pose3d?.ankle(side))
+
+        fun drawCheckedBone(a: Point2D?, b: Point2D?, occA: Boolean, occB: Boolean) {
+            if (occA || occB) {
+                drawBone(canvas, a, b, bonePaintOccluded, withCasing = false)
+            } else {
+                drawBone(canvas, a, b, paint, withCasing = drawJoints)
+            }
+        }
+
+        drawCheckedBone(shoulder, elbow, shOcc, elOcc)
+        drawCheckedBone(elbow, wrist, elOcc, wrOcc)
+        drawCheckedBone(shoulder, hip, shOcc, hpOcc)
+        drawCheckedBone(hip, knee, hpOcc, knOcc)
+        drawCheckedBone(knee, ankle, knOcc, anOcc)
+        drawCheckedBone(ankle, heel, anOcc, false)
+        drawCheckedBone(heel, toe, false, false)
 
         if (drawJoints) {
-            for (j in listOfNotNull(shoulder, elbow, wrist, hip, knee, ankle)) {
-                drawJointDot(canvas, j, 8.0f * scale, jointFillPaint)
+            val joints = listOf(
+                shoulder to shOcc,
+                elbow to elOcc,
+                wrist to wrOcc,
+                hip to hpOcc,
+                knee to knOcc,
+                ankle to anOcc
+            )
+            for ((j, occ) in joints) {
+                if (j != null && !occ) {
+                    drawJointDot(canvas, j, 8.0f * scale, jointFillPaint)
+                }
             }
         }
     }

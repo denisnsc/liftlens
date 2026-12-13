@@ -1,5 +1,6 @@
 package com.liftlens.app.domain.biomechanics.deadlift
 
+import com.liftlens.app.domain.biomechanics.Geometry3DUtils
 import com.liftlens.app.domain.biomechanics.GeometryUtils
 import com.liftlens.app.domain.biomechanics.RepSegmenter
 import com.liftlens.app.domain.biomechanics.SignalSmoothing
@@ -10,6 +11,7 @@ import com.liftlens.app.domain.localization.TextProvider
 import com.liftlens.app.domain.model.BodySide
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.Verdict
 import kotlin.math.max
@@ -53,8 +55,25 @@ object DeadliftAnalyzer {
         seg: RepSegmenter.RawRepSegment,
         poses: List<PoseLandmarks?>,
         activeSide: BodySide,
-        aspectRatio: Float
+        aspectRatio: Float,
+        poses3d: List<PoseLandmarks3D?> = emptyList()
     ): Boolean {
+        val startPose3d = poses3d.getOrNull(seg.startIdx)
+        val turnPose3d = poses3d.getOrNull(seg.turnaroundIdx)
+        if (poses3d.isNotEmpty()) {
+            // In 3D mode, require reliable lifter torso landmarks at start and top lockout so
+            // walk-in / empty-frame plate glitches (uncMm > 280mm) are rejected cleanly.
+            val s3 = startPose3d?.let { Geometry3DUtils.pickReliable(it.leftShoulder, it.rightShoulder, maxUncMm = 280f) }
+            val h3 = startPose3d?.let { Geometry3DUtils.pickReliable(it.leftHip, it.rightHip, maxUncMm = 280f) }
+            val topS3 = turnPose3d?.let { Geometry3DUtils.pickReliable(it.leftShoulder, it.rightShoulder, maxUncMm = 280f) }
+            val topH3 = turnPose3d?.let { Geometry3DUtils.pickReliable(it.leftHip, it.rightHip, maxUncMm = 280f) }
+            if (s3 == null || h3 == null || topS3 == null || topH3 == null) return false
+            val startBack3d = Geometry3DUtils.angleFromHorizontal3DDeg(h3, s3)
+            if (startBack3d > 68f) return false
+            // Lifter's shoulders must actually rise materially from setup to lockout (>= 12 cm)
+            if ((s3.yMm - topS3.yMm) < 120f) return false
+            return true
+        }
         val startPose = poses[seg.startIdx] ?: return true
         val s = startPose.shoulder(activeSide) ?: startPose.leftShoulder ?: startPose.rightShoulder
         val h = startPose.hip(activeSide) ?: startPose.leftHip ?: startPose.rightHip
@@ -68,8 +87,24 @@ object DeadliftAnalyzer {
     internal fun computeFrameAngles(
         pose: PoseLandmarks,
         side: BodySide,
-        aspectRatio: Float
+        aspectRatio: Float,
+        pose3d: PoseLandmarks3D? = null
     ): FrameAngles {
+        if (pose3d != null) {
+            val sh3 = Geometry3DUtils.pickReliable(pose3d.leftShoulder, pose3d.rightShoulder)
+            val hip3 = Geometry3DUtils.pickReliable(pose3d.leftHip, pose3d.rightHip)
+            val back3d = if (hip3 != null && sh3 != null) Geometry3DUtils.angleFromHorizontal3DDeg(hip3, sh3) else null
+            val sSide = Geometry3DUtils.sideOrFallback(pose3d, side, { p, s -> p.shoulder(s) })
+            val hSide = Geometry3DUtils.sideOrFallback(pose3d, side, { p, s -> p.hip(s) })
+            val kSide = Geometry3DUtils.sideOrFallback(pose3d, side, { p, s -> p.knee(s) })
+            val hipAng3d = if (sSide != null && hSide != null && kSide != null) {
+                Geometry3DUtils.jointAngle3DDeg(sSide, hSide, kSide)
+            } else null
+            val knee3d = Geometry3DUtils.kneeAngle3DDeg(pose3d, side)
+            if (back3d != null || hipAng3d != null || knee3d != null) {
+                return FrameAngles(back3d, hipAng3d, knee3d)
+            }
+        }
         val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
         val hip = pose.hip(side) ?: pose.leftHip ?: pose.rightHip
         val knee = pose.knee(side) ?: pose.leftKnee ?: pose.rightKnee
@@ -92,23 +127,50 @@ object DeadliftAnalyzer {
         cmPerNormY: Float,
         common: RepCommonStats,
         strictIpf: Boolean,
-        texts: TextProvider
+        texts: TextProvider,
+        poses3d: List<PoseLandmarks3D?> = emptyList()
     ): RepMetrics {
         val issues = mutableListOf<String>()
         val highlights = mutableListOf<String>()
 
+        var used3D = false
+        val startPose3d = poses3d.getOrNull(seg.startIdx)
+        val startSh3 = startPose3d?.let { Geometry3DUtils.pickReliable(it.leftShoulder, it.rightShoulder) }
+        val startHip3 = startPose3d?.let { Geometry3DUtils.pickReliable(it.leftHip, it.rightHip) }
+
         val startPose = poses[seg.startIdx]
         val startShoulder = startPose?.shoulder(activeSide) ?: startPose?.leftShoulder ?: startPose?.rightShoulder
         val startHip = startPose?.hip(activeSide) ?: startPose?.leftHip ?: startPose?.rightHip
-        val startBackAngle = if (startShoulder != null && startHip != null) {
-            GeometryUtils.angleFromHorizontalDeg(startHip, startShoulder, aspectRatio)
-        } else null
+        val startBackAngle = when {
+            startSh3 != null && startHip3 != null -> {
+                used3D = true
+                Geometry3DUtils.angleFromHorizontal3DDeg(startHip3, startSh3)
+            }
+            startShoulder != null && startHip != null -> GeometryUtils.angleFromHorizontalDeg(startHip, startShoulder, aspectRatio)
+            else -> null
+        }
 
         val topLo = max(seg.startIdx, seg.turnaroundIdx - 3)
         val topHi = min(seg.endIdx, seg.turnaroundIdx + 3)
         var maxLockoutHip = 0f
         var maxLockoutKnee = 0f
         for (i in topLo..topHi) {
+            val p3 = poses3d.getOrNull(i)
+            if (p3 != null) {
+                val s3 = Geometry3DUtils.sideOrFallback(p3, activeSide, { p, s -> p.shoulder(s) })
+                val h3 = Geometry3DUtils.sideOrFallback(p3, activeSide, { p, s -> p.hip(s) })
+                val k3 = Geometry3DUtils.sideOrFallback(p3, activeSide, { p, s -> p.knee(s) })
+                if (s3 != null && h3 != null && k3 != null) {
+                    used3D = true
+                    val hipAng = Geometry3DUtils.jointAngle3DDeg(s3, h3, k3)
+                    if (hipAng > maxLockoutHip) maxLockoutHip = hipAng
+                }
+                Geometry3DUtils.kneeAngle3DDeg(p3, activeSide)?.let { kneeAng ->
+                    used3D = true
+                    if (kneeAng > maxLockoutKnee) maxLockoutKnee = kneeAng
+                }
+                continue
+            }
             val p = poses[i] ?: continue
             val s = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
             val h = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
@@ -125,14 +187,25 @@ object DeadliftAnalyzer {
         }
 
         val earlyIdx = min(seg.turnaroundIdx, seg.startIdx + max(2, (seg.turnaroundIdx - seg.startIdx) / 3))
+        val earlyPose3d = poses3d.getOrNull(earlyIdx)
+        val earlySh3 = earlyPose3d?.let { Geometry3DUtils.pickReliable(it.leftShoulder, it.rightShoulder) }
+        val earlyHip3 = earlyPose3d?.let { Geometry3DUtils.pickReliable(it.leftHip, it.rightHip) }
         val earlyPose = poses[earlyIdx]
         val earlyShoulder = earlyPose?.shoulder(activeSide) ?: earlyPose?.leftShoulder ?: earlyPose?.rightShoulder
         val earlyHip = earlyPose?.hip(activeSide) ?: earlyPose?.leftHip ?: earlyPose?.rightHip
-        val hipsShotUpEarly = if (startHip != null && earlyHip != null && startShoulder != null && earlyShoulder != null) {
-            val hipRiseCm = (startHip.y - earlyHip.y) * cmPerNormY
-            val shoulderRiseCm = (startShoulder.y - earlyShoulder.y) * cmPerNormY
-            hipRiseCm > 6.0f && (hipRiseCm - shoulderRiseCm) > 5.5f
-        } else false
+        val hipsShotUpEarly = when {
+            startHip3 != null && earlyHip3 != null && startSh3 != null && earlySh3 != null -> {
+                val hipRiseCm = (startHip3.yMm - earlyHip3.yMm) / 10f
+                val shoulderRiseCm = (startSh3.yMm - earlySh3.yMm) / 10f
+                hipRiseCm > 6.0f && (hipRiseCm - shoulderRiseCm) > 5.5f
+            }
+            startHip != null && earlyHip != null && startShoulder != null && earlyShoulder != null -> {
+                val hipRiseCm = (startHip.y - earlyHip.y) * cmPerNormY
+                val shoulderRiseCm = (startShoulder.y - earlyShoulder.y) * cmPerNormY
+                hipRiseCm > 6.0f && (hipRiseCm - shoulderRiseCm) > 5.5f
+            }
+            else -> false
+        }
 
         var hitchingDetected = false
         val pullLen = seg.turnaroundIdx - seg.startIdx
@@ -206,7 +279,8 @@ object DeadliftAnalyzer {
             hitchingDetected = hitchingDetected,
             verdict = verdict,
             issues = issues,
-            highlights = highlights
+            highlights = highlights,
+            used3DMetrics = used3D
         )
     }
 }

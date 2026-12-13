@@ -1,5 +1,6 @@
 package com.liftlens.app.domain.biomechanics.bench
 
+import com.liftlens.app.domain.biomechanics.Geometry3DUtils
 import com.liftlens.app.domain.biomechanics.GeometryUtils
 import com.liftlens.app.domain.biomechanics.RepSegmenter
 import com.liftlens.app.domain.biomechanics.common.BiomechanicsCommon
@@ -9,7 +10,9 @@ import com.liftlens.app.domain.localization.TextProvider
 import com.liftlens.app.domain.model.BodySide
 import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.Point2D
+import com.liftlens.app.domain.model.Point3D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.Verdict
 import kotlin.math.abs
@@ -280,8 +283,18 @@ object BenchAnalyzer {
     internal fun computeFrameAngles(
         pose: PoseLandmarks,
         side: BodySide,
-        aspectRatio: Float
+        aspectRatio: Float,
+        pose3d: PoseLandmarks3D? = null
     ): FrameAngles {
+        if (pose3d != null) {
+            val arm3d = reliableBenchArm3D(pose3d, side)
+            val elbow3d = arm3d?.let { (s, e, w) -> Geometry3DUtils.jointAngle3DDeg(s, e, w) }
+            val forearm3d = arm3d?.let { (_, e, w) -> Geometry3DUtils.angleFromVerticalUp3DDeg(e, w) }
+            val knee3d = Geometry3DUtils.kneeAngle3DDeg(pose3d, side)
+            // When 3D pose exists, respect calibrated occlusion gating: if wrists are hidden behind a
+            // 20 kg plate (uncMm > 220 mm), return null rather than hallucinating fake 2D elbow angles.
+            return FrameAngles(elbow3d, forearm3d, knee3d)
+        }
         val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
         val elbow = pose.elbow(side) ?: pose.leftElbow ?: pose.rightElbow
         val wrist = pose.wrist(side) ?: pose.leftWrist ?: pose.rightWrist
@@ -295,6 +308,20 @@ object BenchAnalyzer {
         return FrameAngles(elbowAngle, forearmFromVert, kneeAngle)
     }
 
+    private fun reliableBenchArm3D(
+        pose3d: PoseLandmarks3D,
+        preferredSide: BodySide
+    ): Triple<Point3D, Point3D, Point3D>? {
+        fun trySide(s: BodySide): Triple<Point3D, Point3D, Point3D>? {
+            val sh = pose3d.shoulder(s)?.takeIf { it.isReliable() } ?: return null
+            val el = pose3d.elbow(s)?.takeIf { it.isReliable() } ?: return null
+            val wr = pose3d.wrist(s)?.takeIf { it.isReliable() } ?: return null
+            return Triple(sh, el, wr)
+        }
+        val other = if (preferredSide == BodySide.LEFT) BodySide.RIGHT else BodySide.LEFT
+        return trySide(preferredSide) ?: trySide(other)
+    }
+
     internal fun evaluateRep(
         seg: RepSegmenter.RawRepSegment,
         poses: List<PoseLandmarks?>,
@@ -305,7 +332,8 @@ object BenchAnalyzer {
         cmPerNormY: Float,
         common: RepCommonStats,
         strictIpf: Boolean,
-        texts: TextProvider
+        texts: TextProvider,
+        poses3d: List<PoseLandmarks3D?> = emptyList()
     ): RepMetrics {
         val issues = mutableListOf<String>()
         val highlights = mutableListOf<String>()
@@ -314,8 +342,30 @@ object BenchAnalyzer {
         var minElbowDeg = Float.POSITIVE_INFINITY
         var bottomForearmDev = 0f
         var lockoutElbowDeg = 0f
+        var hasAny3DInRep = false
+        var reliableArm3DCount = 0
+        var total3DFramesInRep = 0
 
         for (i in seg.startIdx..seg.endIdx) {
+            val p3 = poses3d.getOrNull(i)
+            if (p3 != null) {
+                hasAny3DInRep = true
+                total3DFramesInRep++
+                val arm = reliableBenchArm3D(p3, activeSide)
+                if (arm != null) {
+                    reliableArm3DCount++
+                    val (s, e, w) = arm
+                    val elbowAng = Geometry3DUtils.jointAngle3DDeg(s, e, w)
+                    if (elbowAng < minElbowDeg) minElbowDeg = elbowAng
+                    if (i >= seg.endIdx - 3 && elbowAng > lockoutElbowDeg) {
+                        lockoutElbowDeg = elbowAng
+                    }
+                    if (i == seg.turnaroundIdx) {
+                        bottomForearmDev = Geometry3DUtils.angleFromVerticalUp3DDeg(e, w)
+                    }
+                }
+                continue
+            }
             val p = poses[i] ?: continue
             val shoulder = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
             val elbow = p.elbow(activeSide) ?: p.leftElbow ?: p.rightElbow
@@ -332,6 +382,9 @@ object BenchAnalyzer {
                 bottomForearmDev = GeometryUtils.angleFromVerticalUpDeg(elbow, wrist, aspectRatio)
             }
         }
+
+        val used3DArm = hasAny3DInRep && reliableArm3DCount >= 3
+        val armsOccluded3D = hasAny3DInRep && !used3DArm
 
         val bottomBar = barPoints[seg.turnaroundIdx]
         val endBar = barPoints[seg.endIdx]
@@ -357,75 +410,132 @@ object BenchAnalyzer {
             }
         }
 
-        // In front/foot-end view, locked-out arms foreshorten in 2D (~135-155 deg)
-        val lockoutFailMaxDeg = if (isProfile) 158f else 128f
-        if (lockoutElbowDeg in 60f..lockoutFailMaxDeg) {
-            verdict = Verdict.NO_LIFT
-            issues += texts.get("fb_bench_incomplete_lockout", lockoutElbowDeg.toInt())
-        } else if (lockoutElbowDeg >= if (isProfile) 165f else 140f) {
-            highlights += texts.get("fb_bench_solid_lockout", lockoutElbowDeg.toInt())
-        }
+        // In 3D mode, elbow lockout is viewpoint-invariant (~165°+ even in foot-end / front view!).
+        // In legacy 2D front/foot-end view, locked-out arms foreshorten (~135-155 deg).
+        // When wrists are occluded behind 20 kg plates in side view (armsOccluded3D), skip lockout failure.
+        val lockoutFailMaxDeg = if (used3DArm || isProfile) 158f else 128f
+        val lockoutGoodMinDeg = if (used3DArm || isProfile) 165f else 140f
+        if (!armsOccluded3D) {
+            if (lockoutElbowDeg in 60f..lockoutFailMaxDeg) {
+                verdict = Verdict.NO_LIFT
+                issues += texts.get("fb_bench_incomplete_lockout", lockoutElbowDeg.toInt())
+            } else if (lockoutElbowDeg >= lockoutGoodMinDeg) {
+                highlights += texts.get("fb_bench_solid_lockout", lockoutElbowDeg.toInt())
+            }
 
-        if (isProfile && bottomForearmDev in 18f..65f) {
-            if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-            issues += texts.get("fb_bench_forearm_off_vertical", bottomForearmDev.toInt())
-        }
-
-        // IPF Hip / glute contact on bench check
-        val repHipYs = mutableListOf<Float>()
-        for (i in seg.startIdx..seg.endIdx) {
-            val p = poses[i] ?: continue
-            val hy = when {
-                p.leftHip != null && p.rightHip != null -> (p.leftHip.y + p.rightHip.y) * 0.5f
-                else -> (p.hip(activeSide) ?: p.leftHip ?: p.rightHip)?.y
-            } ?: continue
-            repHipYs += hy
-        }
-        if (repHipYs.size >= 6) {
-            val baseEnd = min(repHipYs.size - 1, 3)
-            val startHips = repHipYs.subList(0, baseEnd + 1).sorted()
-            val baseHipY = startHips[startHips.size / 2]
-            val sortedHips = repHipYs.sorted()
-            val peakHighHipY = sortedHips[(sortedHips.size * 0.10f).toInt().coerceIn(0, sortedHips.lastIndex)]
-            val hipLiftNormY = (baseHipY - peakHighHipY).coerceAtLeast(0f)
-            val hipLiftCm = hipLiftNormY * cmPerNormY
-            if (hipLiftCm >= 6.5f && hipLiftNormY >= 0.045f) {
-                verdict = if (strictIpf) Verdict.NO_LIFT else if (verdict == Verdict.GOOD_LIFT) Verdict.BORDERLINE else verdict
-                issues += texts.get("fb_bench_hips_lifted", BiomechanicsCommon.fmt1(hipLiftCm))
-            } else if (hipLiftNormY <= 0.025f) {
-                highlights += texts.get("fb_bench_hips_planted")
+            if ((used3DArm || isProfile) && bottomForearmDev in 18f..65f) {
+                if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                issues += texts.get("fb_bench_forearm_off_vertical", bottomForearmDev.toInt())
             }
         }
 
-        // IPF Foot placement stability check
-        fun measureFootShiftNormY(selector: (PoseLandmarks) -> Point2D?): Float? {
-            val pts = mutableListOf<Point2D>()
+        // IPF Hip / glute contact on bench check (prefer true 3D metric vertical lift when available)
+        val repHip3DYmm = mutableListOf<Float>()
+        for (i in seg.startIdx..seg.endIdx) {
+            val p3 = poses3d.getOrNull(i) ?: continue
+            val h3 = Geometry3DUtils.pickReliable(p3.leftHip, p3.rightHip) ?: continue
+            repHip3DYmm += h3.yMm
+        }
+        if (repHip3DYmm.size >= 6) {
+            val baseEnd = min(repHip3DYmm.size - 1, 3)
+            val startHips = repHip3DYmm.subList(0, baseEnd + 1).sorted()
+            val baseHipMm = startHips[startHips.size / 2]
+            val sortedHips = repHip3DYmm.sorted()
+            val peakHighHipMm = sortedHips[(sortedHips.size * 0.10f).toInt().coerceIn(0, sortedHips.lastIndex)]
+            val hipLiftCm = ((baseHipMm - peakHighHipMm) / 10f).coerceAtLeast(0f)
+            if (hipLiftCm >= 6.5f) {
+                verdict = if (strictIpf) Verdict.NO_LIFT else if (verdict == Verdict.GOOD_LIFT) Verdict.BORDERLINE else verdict
+                issues += texts.get("fb_bench_hips_lifted", BiomechanicsCommon.fmt1(hipLiftCm))
+            } else if (hipLiftCm <= 3.5f) {
+                highlights += texts.get("fb_bench_hips_planted")
+            }
+        } else {
+            val repHipYs = mutableListOf<Float>()
+            for (i in seg.startIdx..seg.endIdx) {
+                val p = poses[i] ?: continue
+                val hy = when {
+                    p.leftHip != null && p.rightHip != null -> (p.leftHip.y + p.rightHip.y) * 0.5f
+                    else -> (p.hip(activeSide) ?: p.leftHip ?: p.rightHip)?.y
+                } ?: continue
+                repHipYs += hy
+            }
+            if (repHipYs.size >= 6) {
+                val baseEnd = min(repHipYs.size - 1, 3)
+                val startHips = repHipYs.subList(0, baseEnd + 1).sorted()
+                val baseHipY = startHips[startHips.size / 2]
+                val sortedHips = repHipYs.sorted()
+                val peakHighHipY = sortedHips[(sortedHips.size * 0.10f).toInt().coerceIn(0, sortedHips.lastIndex)]
+                val hipLiftNormY = (baseHipY - peakHighHipY).coerceAtLeast(0f)
+                val hipLiftCm = hipLiftNormY * cmPerNormY
+                if (hipLiftCm >= 6.5f && hipLiftNormY >= 0.045f) {
+                    verdict = if (strictIpf) Verdict.NO_LIFT else if (verdict == Verdict.GOOD_LIFT) Verdict.BORDERLINE else verdict
+                    issues += texts.get("fb_bench_hips_lifted", BiomechanicsCommon.fmt1(hipLiftCm))
+                } else if (hipLiftNormY <= 0.025f) {
+                    highlights += texts.get("fb_bench_hips_planted")
+                }
+            }
+        }
+
+        // IPF Foot placement stability check (prefer 3D metric shift when reliable ankles exist)
+        fun measureFootShift3DCm(selector: (PoseLandmarks3D) -> Point3D?): Float? {
+            val pts = mutableListOf<Point3D>()
             val endCheck = (seg.endIdx - 2).coerceAtLeast(seg.startIdx)
             for (i in seg.startIdx..endCheck) {
-                val pt = poses[i]?.let(selector) ?: continue
+                val pt = poses3d.getOrNull(i)?.let(selector)?.takeIf { it.isReliable() } ?: continue
                 pts += pt
             }
             if (pts.size < 6) return null
-            val bx = pts.take(4).map { it.x }.sorted()[min(3, pts.size - 1) / 2]
-            val by = pts.take(4).map { it.y }.sorted()[min(3, pts.size - 1) / 2]
-            val dists = pts.map {
-                GeometryUtils.distanceNormY(it, Point2D(bx, by, 1f), aspectRatio)
-            }.sorted()
-            return dists[(dists.size * 0.90f).toInt().coerceIn(0, dists.lastIndex)]
+            val basePts = pts.take(4)
+            val bx = basePts.map { it.xMm }.sorted()[basePts.size / 2]
+            val by = basePts.map { it.yMm }.sorted()[basePts.size / 2]
+            val bz = basePts.map { it.zMm }.sorted()[basePts.size / 2]
+            val basePt = Point3D(bx, by, bz)
+            val distsCm = pts.map { Geometry3DUtils.distanceCm(it, basePt) }.sorted()
+            return distsCm[(distsCm.size * 0.90f).toInt().coerceIn(0, distsCm.lastIndex)]
         }
 
-        val footNormShifts = listOfNotNull(
-            measureFootShiftNormY { it.leftAnkle },
-            measureFootShiftNormY { it.rightAnkle }
+        val footShifts3DCm = listOfNotNull(
+            measureFootShift3DCm { it.leftAnkle },
+            measureFootShift3DCm { it.rightAnkle }
         )
-        if (footNormShifts.isNotEmpty()) {
-            val maxNormShift = footNormShifts.max()
-            val maxFootShiftCm = maxNormShift * cmPerNormY
-            if (maxFootShiftCm >= 7.5f && maxNormShift >= 0.055f) {
+        if (footShifts3DCm.isNotEmpty()) {
+            val maxFootShiftCm = footShifts3DCm.max()
+            if (maxFootShiftCm >= 7.5f) {
                 if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
                 issues += texts.get("fb_bench_foot_movement", BiomechanicsCommon.fmt1(maxFootShiftCm))
-            } else if (maxNormShift <= 0.025f) {
+            } else if (maxFootShiftCm <= 3.5f) {
                 highlights += texts.get("fb_bench_stable_feet")
+            }
+        } else {
+            fun measureFootShiftNormY(selector: (PoseLandmarks) -> Point2D?): Float? {
+                val pts = mutableListOf<Point2D>()
+                val endCheck = (seg.endIdx - 2).coerceAtLeast(seg.startIdx)
+                for (i in seg.startIdx..endCheck) {
+                    val pt = poses[i]?.let(selector) ?: continue
+                    pts += pt
+                }
+                if (pts.size < 6) return null
+                val bx = pts.take(4).map { it.x }.sorted()[min(3, pts.size - 1) / 2]
+                val by = pts.take(4).map { it.y }.sorted()[min(3, pts.size - 1) / 2]
+                val dists = pts.map {
+                    GeometryUtils.distanceNormY(it, Point2D(bx, by, 1f), aspectRatio)
+                }.sorted()
+                return dists[(dists.size * 0.90f).toInt().coerceIn(0, dists.lastIndex)]
+            }
+
+            val footNormShifts = listOfNotNull(
+                measureFootShiftNormY { it.leftAnkle },
+                measureFootShiftNormY { it.rightAnkle }
+            )
+            if (footNormShifts.isNotEmpty()) {
+                val maxNormShift = footNormShifts.max()
+                val maxFootShiftCm = maxNormShift * cmPerNormY
+                if (maxFootShiftCm >= 7.5f && maxNormShift >= 0.055f) {
+                    if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
+                    issues += texts.get("fb_bench_foot_movement", BiomechanicsCommon.fmt1(maxFootShiftCm))
+                } else if (maxNormShift <= 0.025f) {
+                    highlights += texts.get("fb_bench_stable_feet")
+                }
             }
         }
 
@@ -446,13 +556,15 @@ object BenchAnalyzer {
             maxBackwardDriftCm = common.maxBackCm,
             totalHorizontalDriftCm = common.totalDriftCm,
             benchPauseSec = common.pauseDurationSec,
-            minElbowAngleDeg = if (minElbowDeg.isFinite()) minElbowDeg else null,
-            forearmDeviationDeg = if (bottomForearmDev in 1f..65f) bottomForearmDev else null,
-            lockoutElbowAngleDeg = if (lockoutElbowDeg >= 60f) lockoutElbowDeg else null,
+            minElbowAngleDeg = if (!armsOccluded3D && minElbowDeg.isFinite()) minElbowDeg else null,
+            forearmDeviationDeg = if (!armsOccluded3D && bottomForearmDev in 1f..65f) bottomForearmDev else null,
+            lockoutElbowAngleDeg = if (!armsOccluded3D && lockoutElbowDeg >= 60f) lockoutElbowDeg else null,
             jCurveTowardHeadCm = jCurveCm,
             verdict = verdict,
             issues = issues,
-            highlights = highlights
+            highlights = highlights,
+            used3DMetrics = hasAny3DInRep,
+            occludedWarning = armsOccluded3D
         )
     }
 }

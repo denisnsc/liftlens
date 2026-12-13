@@ -12,8 +12,8 @@ android {
         applicationId = "com.liftlens.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.2.2"
+        versionCode = 7
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -84,10 +84,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
 
-    // Offline bundled 33-point BlazePose model (zero server, zero API key)
-    implementation("com.google.mlkit:pose-detection-accurate:18.0.0-beta5")
+    // On-device ONNX Runtime for downloaded FP16 3D NLF-L pose + person + barbell plate models
+    // (Models are NOT bundled in the APK — downloaded once on first start for offline use)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
 
     // Smooth playback of input and annotated videos
     implementation("androidx.media3:media3-exoplayer:1.5.1")

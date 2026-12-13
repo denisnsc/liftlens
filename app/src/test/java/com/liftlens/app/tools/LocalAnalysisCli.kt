@@ -7,7 +7,9 @@ import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AppLanguage
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.Point2D
+import com.liftlens.app.domain.model.Point3D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import com.liftlens.app.domain.model.RawFrameData
 import java.io.File
 import java.util.Locale
@@ -56,13 +58,15 @@ object LocalAnalysisCli {
         sb.append("  \"activeSide\": \"${result.activeSide.name}\",\n")
         sb.append("  \"cameraView\": \"${result.cameraView.name}\",\n")
         sb.append("  \"overallVerdict\": \"${result.overallVerdict.name}\",\n")
+        sb.append("  \"used3DMetrics\": ${result.used3DMetrics},\n")
         sb.append("  \"videoWidth\": ${result.videoWidth},\n")
         sb.append("  \"videoHeight\": ${result.videoHeight},\n")
         sb.append("  \"reportText\": ${jsonStr(result.reportText)},\n")
 
         sb.append("  \"reps\": [\n")
         result.reps.forEachIndexed { idx, r ->
-            sb.append("    {\"repNumber\":${r.repNumber},\"startFrameIdx\":${r.startFrameIdx},\"turnaroundFrameIdx\":${r.turnaroundFrameIdx},\"endFrameIdx\":${r.endFrameIdx},\"verdict\":\"${r.verdict.name}\"}")
+            val ipf = r.squatIpfSurfaceDepthCm?.let { fmt(it) } ?: "null"
+            sb.append("    {\"repNumber\":${r.repNumber},\"startFrameIdx\":${r.startFrameIdx},\"turnaroundFrameIdx\":${r.turnaroundFrameIdx},\"endFrameIdx\":${r.endFrameIdx},\"verdict\":\"${r.verdict.name}\",\"squatIpfSurfaceDepthCm\":$ipf,\"used3D\":${r.used3DMetrics}}")
             sb.append(if (idx < result.reps.lastIndex) ",\n" else "\n")
         }
         sb.append("  ],\n")
@@ -107,6 +111,7 @@ object LocalAnalysisCli {
             sb.append("\"pAng\":${f.primaryAngleDeg?.let { fmt(it) } ?: "null"},")
             sb.append("\"sAng\":${f.secondaryAngleDeg?.let { fmt(it) } ?: "null"},")
             sb.append("\"kAng\":${f.kneeAngleDeg?.let { fmt(it) } ?: "null"},")
+            sb.append("\"ipfCm\":${f.ipfSurfaceDepthCm?.let { fmt(it) } ?: "null"},")
             sb.append("\"drift\":${fmt(f.barDriftCm)},")
             sb.append("\"verdict\":${f.instantVerdict?.let { "\"${it.name}\"" } ?: "null"},")
             sb.append("\"verdictBadge\":${verdictBadge?.let { jsonStr(it) } ?: "null"},")
@@ -147,16 +152,45 @@ object LocalAnalysisCli {
             }
             val chunk = body.substring(objStart, objEnd + 1)
             val ts = Regex(""""t"\s*:\s*(\d+)""").find(chunk)!!.groupValues[1].toLong()
-            frames += RawFrameData(timestampUs = ts, pose = parsePose(chunk))
+            val barMatch = Regex(""""bar"\s*:\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]""").find(chunk)
+            val barPt = barMatch?.let {
+                Point2D(it.groupValues[1].toFloat(), it.groupValues[2].toFloat(), it.groupValues[3].toFloat())
+            }
+            val barConf = barPt?.confidence ?: 0f
+            frames += RawFrameData(
+                timestampUs = ts,
+                pose = parsePose(extractObject(chunk, "p")),
+                refinedBarPoint = barPt,
+                pose3d = parsePose3D(extractObject(chunk, "p3d")),
+                barConfidence = barConf
+            )
             i = objEnd + 1
         }
         return frames
     }
 
-    private fun parsePose(chunk: String): PoseLandmarks? {
-        if (chunk.contains("\"p\": null") || chunk.contains("\"p\":null")) return null
+    private fun extractObject(chunk: String, key: String): String? {
+        val m = Regex(""""$key"\s*:\s*""").find(chunk) ?: return null
+        val start = m.range.last + 1
+        if (start >= chunk.length || chunk[start] != '{') return null
+        var depth = 0
+        var end = start
+        while (end < chunk.length) {
+            val ch = chunk[end]
+            if (ch == '{') depth++
+            else if (ch == '}') {
+                depth--
+                if (depth == 0) return chunk.substring(start, end + 1)
+            }
+            end++
+        }
+        return null
+    }
+
+    private fun parsePose(obj: String?): PoseLandmarks? {
+        if (obj == null) return null
         fun pt(name: String): Point2D? {
-            val m = Regex(""""$name"\s*:\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]""").find(chunk)
+            val m = Regex(""""$name"\s*:\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]""").find(obj)
                 ?: return null
             return Point2D(m.groupValues[1].toFloat(), m.groupValues[2].toFloat(), m.groupValues[3].toFloat())
         }
@@ -169,7 +203,36 @@ object LocalAnalysisCli {
             leftKnee = pt("leftKnee"), rightKnee = pt("rightKnee"),
             leftAnkle = pt("leftAnkle"), rightAnkle = pt("rightAnkle"),
             leftHeel = pt("leftHeel"), rightHeel = pt("rightHeel"),
-            leftFootIndex = pt("leftFootIndex"), rightFootIndex = pt("rightFootIndex")
+            leftFootIndex = pt("leftFootIndex"), rightFootIndex = pt("rightFootIndex"),
+            leftThighCrease = pt("leftThighCrease"), rightThighCrease = pt("rightThighCrease"),
+            leftPatellaTop = pt("leftPatellaTop"), rightPatellaTop = pt("rightPatellaTop")
+        )
+    }
+
+    private fun parsePose3D(obj: String?): PoseLandmarks3D? {
+        if (obj == null) return null
+        fun pt3(name: String): Point3D? {
+            val m = Regex(""""$name"\s*:\s*\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]""").find(obj)
+                ?: return null
+            return Point3D(
+                xMm = m.groupValues[1].toFloat(),
+                yMm = m.groupValues[2].toFloat(),
+                zMm = m.groupValues[3].toFloat(),
+                uncMm = m.groupValues[4].toFloat()
+            )
+        }
+        return PoseLandmarks3D(
+            nose = pt3("nose"),
+            leftShoulder = pt3("leftShoulder"), rightShoulder = pt3("rightShoulder"),
+            leftElbow = pt3("leftElbow"), rightElbow = pt3("rightElbow"),
+            leftWrist = pt3("leftWrist"), rightWrist = pt3("rightWrist"),
+            leftHip = pt3("leftHip"), rightHip = pt3("rightHip"),
+            leftKnee = pt3("leftKnee"), rightKnee = pt3("rightKnee"),
+            leftAnkle = pt3("leftAnkle"), rightAnkle = pt3("rightAnkle"),
+            leftHeel = pt3("leftHeel"), rightHeel = pt3("rightHeel"),
+            leftFootIndex = pt3("leftFootIndex"), rightFootIndex = pt3("rightFootIndex"),
+            leftThighCrease = pt3("leftThighCrease"), rightThighCrease = pt3("rightThighCrease"),
+            leftPatellaTop = pt3("leftPatellaTop"), rightPatellaTop = pt3("rightPatellaTop")
         )
     }
 
@@ -194,7 +257,11 @@ object LocalAnalysisCli {
             p.leftHeel?.let { "\"leftHeel\":${pointJson(it)}" },
             p.rightHeel?.let { "\"rightHeel\":${pointJson(it)}" },
             p.leftFootIndex?.let { "\"leftFootIndex\":${pointJson(it)}" },
-            p.rightFootIndex?.let { "\"rightFootIndex\":${pointJson(it)}" }
+            p.rightFootIndex?.let { "\"rightFootIndex\":${pointJson(it)}" },
+            p.leftThighCrease?.let { "\"leftThighCrease\":${pointJson(it)}" },
+            p.rightThighCrease?.let { "\"rightThighCrease\":${pointJson(it)}" },
+            p.leftPatellaTop?.let { "\"leftPatellaTop\":${pointJson(it)}" },
+            p.rightPatellaTop?.let { "\"rightPatellaTop\":${pointJson(it)}" }
         )
         return "{${entries.joinToString(",")}}"
     }

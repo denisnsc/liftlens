@@ -1,12 +1,12 @@
 """
 Local desktop preview runner for LiftLens (1-to-1 visual parity with Android OverlayRenderer).
-Runs BlazePose Heavy (~22 fps, spotter-guard + bench upper-body ROI) + the EXACT production
-Kotlin PowerliftingAnalyzer via Gradle (`:app:runLocalAnalysis`), then renders the full
-glowing bar path, lift-specific skeleton, angle arcs, callout pills, and localized HUD into
-`preview_out/`.
+Supports both:
+  - `--backend nlf_onnx` (DEFAULT when FP16 ONNX models are present): exact production
+    YOLOX-tiny locked envelope + NLF-L 21-point 3D FP16 ONNX + RF-DETR plate_320_fp16 ONNX
+  - `--backend blazepose`: legacy MediaPipe BlazePose Heavy 2D fallback
 
 Usage:
-    python tools/preview_video.py "samples/squat_front.mp4" --lift AUTO --lang RU
+    python tools/preview_video.py "samples/bench_side.mp4" --backend nlf_onnx --model-dir <onnx_dir> --lift AUTO --lang EN
 """
 import argparse
 import bisect
@@ -16,9 +16,15 @@ import os
 import subprocess
 import urllib.request
 import cv2
-import mediapipe as mp
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+LL_21_NAMES = [
+    "nose", "leftShoulder", "rightShoulder", "leftElbow", "rightElbow",
+    "leftWrist", "rightWrist", "leftHip", "rightHip", "leftKnee", "rightKnee",
+    "leftAnkle", "rightAnkle", "leftHeel", "rightHeel", "leftFootIndex", "rightFootIndex",
+    "leftThighCrease", "rightThighCrease", "leftPatellaTop", "rightPatellaTop",
+]
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_DIR = os.path.join(REPO_ROOT, "preview_out")
@@ -58,7 +64,216 @@ def ensure_model():
         urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
 
 
+def extract_trace_nlf_onnx(video_path: str, trace_path: str, model_dir: str):
+    """Exact 1-to-1 desktop mirror of Android's PoseFrameExtractor + Nlf3dPoseExtractor + BarbellPlateDetector."""
+    import onnxruntime as ort
+
+    nlf_path = os.path.join(model_dir, "nlf_l_21pt_fp16.onnx")
+    yolox_path = os.path.join(model_dir, "yolox_tiny_person_fp16.onnx")
+    plate_path = os.path.join(model_dir, "plate_320_fp16.onnx")
+    for p in (nlf_path, yolox_path):
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"Missing ONNX model: {p} (export via tools/export_nlf_onnx.py)")
+
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    nlf_sess = ort.InferenceSession(nlf_path, providers=providers)
+    yolox_sess = ort.InferenceSession(yolox_path, providers=providers)
+    plate_sess = ort.InferenceSession(plate_path, providers=providers) if os.path.exists(plate_path) else None
+
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    scale = min(1.0, 720.0 / max(w, h))
+    aw = max(128, (int(w * scale) // 4) * 4)
+    ah = max(128, (int(h * scale) // 4) * 4)
+    min_interval_us = 45_000
+
+    # Sample frames once into memory (compact 720p) for two-pass locked-envelope parity
+    sampled = []
+    last_ts = -1
+    idx = 0
+    while True:
+        ret, bgr = cap.read()
+        if not ret:
+            break
+        ts_us = int((idx / fps) * 1_000_000)
+        if last_ts < 0 or (ts_us - last_ts) >= min_interval_us:
+            last_ts = ts_us
+            if aw != w or ah != h:
+                bgr = cv2.resize(bgr, (aw, ah), interpolation=cv2.INTER_LINEAR)
+            sampled.append((ts_us, bgr))
+        idx += 1
+    cap.release()
+
+    # Pass 1A: YOLOX-tiny person detections + locked full-set envelope
+    y_in = yolox_sess.get_inputs()[0].name
+    per_frame_dets = []
+    for _, bgr in sampled:
+        r = min(416.0 / aw, 416.0 / ah)
+        dw, dh = int(aw * r), int(ah * r)
+        pad = np.full((416, 416, 3), 114, dtype=np.uint8)
+        pad[:dh, :dw] = cv2.resize(bgr, (dw, dh))
+        inp = pad.astype(np.float32).transpose(2, 0, 1)[None]
+        dets = yolox_sess.run(None, {y_in: inp})[0][0]
+        boxes = []
+        for x0, y0, x1, y1, sc in dets:
+            if sc >= 0.35 and (x1 - x0) / r >= aw * 0.08 and (y1 - y0) / r >= ah * 0.10:
+                boxes.append((max(0.0, x0 / r), max(0.0, y0 / r), min(float(aw), x1 / r), min(float(ah), y1 / r), float(sc)))
+        per_frame_dets.append(boxes)
+
+    def iou(a, b):
+        ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+        ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+        union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return inter / union if union > 1e-3 else 0.0
+
+    tracked = [None] * len(sampled)
+    prev = None
+    missed = 0
+    for i, boxes in enumerate(per_frame_dets):
+        if not boxes:
+            missed += 1
+            continue
+        if prev is None or missed >= 15:
+            best = max(boxes, key=lambda b: b[4] * math.sqrt((b[2] - b[0]) * (b[3] - b[1])) * max(0.25, 1.15 - 1.1 * abs(((b[0] + b[2]) * 0.5 - aw * 0.5) / aw)))
+        else:
+            cands = []
+            for b in boxes:
+                ov = iou(prev, b)
+                dn = math.hypot(((b[0] + b[2]) * 0.5 - (prev[0] + prev[2]) * 0.5) / aw, ((b[1] + b[3]) * 0.5 - (prev[1] + prev[3]) * 0.5) / ah)
+                if ov >= 0.05 or dn <= 0.25:
+                    cands.append((ov * 2.5 + (1.0 - dn) + 0.3 * b[4], b))
+            best = max(cands, key=lambda x: x[0])[1] if cands else None
+        if best is not None:
+            tracked[i] = best
+            prev = best
+            missed = 0
+        else:
+            missed += 1
+
+    valid_b = [b for b in tracked if b is not None]
+    envelope = None
+    if len(valid_b) >= 3:
+        x0s = sorted(b[0] for b in valid_b); y0s = sorted(b[1] for b in valid_b)
+        x1s = sorted(b[2] for b in valid_b); y1s = sorted(b[3] for b in valid_b)
+        lo, hi = int(len(valid_b) * 0.05), min(len(valid_b) - 1, int(len(valid_b) * 0.95))
+        px, py = (x1s[hi] - x0s[lo]) * 0.08, (y1s[hi] - y0s[lo]) * 0.08
+        envelope = (max(0.0, x0s[lo] - px), max(0.0, y0s[lo] - py), min(float(aw), x1s[hi] + px), min(float(ah), y1s[hi] + py))
+
+    # Pinhole intrinsics for aw x ah
+    f_len = max(aw, ah) / (2.0 * math.tan(math.radians(55.0) * 0.5))
+    K_full = np.array([[f_len, 0.0, (aw - 1) * 0.5], [0.0, f_len, (ah - 1) * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+    inv_K = np.linalg.inv(K_full)
+
+    def make_crop_params(box):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        pts = np.array([[cx, cy, 1], [cx, y0, 1], [x1, cy, 1], [cx, y1, 1], [x0, cy, 1]], dtype=np.float64)
+        cam = (inv_K @ pts.T).T
+        cam[:, 2] = 1.0
+        nz = cam[0] / np.linalg.norm(cam[0])
+        nx = np.cross(nz, np.array([0.0, -1.0, 0.0]))
+        nx = nx / np.linalg.norm(nx) if np.linalg.norm(nx) > 1e-9 else np.array([1.0, 0.0, 0.0])
+        ny = np.cross(nz, nx)
+        R = np.stack([nx, ny, nz], axis=0)
+        sp = (K_full @ R @ cam[1:].T).T
+        sp = sp[:, :2] / np.maximum(1e-6, sp[:, 2:3])
+        bs = max(np.linalg.norm(sp[0] - sp[2]), np.linalg.norm(sp[1] - sp[3]), 1.0)
+        sc = 384.0 / bs
+        K_crop = np.array([[f_len * sc, 0.0, 192.0], [0.0, f_len * sc, 192.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        H_c2s = K_full @ R.T @ np.linalg.inv(K_crop)
+        return K_crop, R, H_c2s
+
+    mean_p = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+    std_p = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+    nlf_in = nlf_sess.get_inputs()[0].name
+    plate_in = plate_sess.get_inputs()[0].name if plate_sess else None
+
+    first_p = next((i for i, b in enumerate(tracked) if b is not None), len(sampled))
+    last_p = max((i for i, b in enumerate(tracked) if b is not None), default=-1)
+    frames_out = []
+
+    for i, (ts_us, bgr) in enumerate(sampled):
+        box = None
+        if first_p <= i <= last_p:
+            if tracked[i] is not None or any(tracked[k] is not None for k in range(max(first_p, i - 8), min(last_p, i + 8) + 1)):
+                box = envelope or tracked[i][:4]
+
+        p2_dict, p3_dict, bar_arr = None, None, None
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+        if box is not None:
+            K_crop, R, H_c2s = make_crop_params(box)
+            crop = cv2.warpPerspective(rgb, H_c2s, (384, 384), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(0, 0, 0))
+            inp = (crop.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+            c2, c3, u_m = nlf_sess.run(None, {nlf_in: inp})
+            c2, c3, u_m = c2[0].astype(np.float64), c3[0].astype(np.float64), u_m[0].astype(np.float64)
+            inv_Kc = np.linalg.inv(K_crop)
+            c2_norm = (np.concatenate([c2, np.ones((21, 1))], axis=-1) @ inv_Kc.T)[:, :2]
+            valid = (c2[:, 0] >= 32.0) & (c2[:, 0] <= 352.0) & (c2[:, 1] >= 32.0) & (c2[:, 1] <= 352.0) & (u_m < 0.90)
+            if valid.sum() < 3:
+                valid[:] = True
+            mf = valid.astype(np.float64)[:, None]
+            den = max(valid.sum() * 2.0, 1e-8)
+            s2d = math.sqrt(float(np.sum((c2_norm ** 2) * mf)) / den + 1e-10)
+            rel_bp = c2_norm * c3[:, 2:3] - c3[:, :2]
+            sbp = math.sqrt(float(np.sum((rel_bp ** 2) * mf)) / den + 1e-10)
+            A = np.zeros((42, 3), dtype=np.float64)
+            r2d = (c2_norm / s2d).reshape(-1)
+            for k in range(21):
+                A[2 * k, 0] = 1.0; A[2 * k, 2] = -r2d[2 * k]
+                A[2 * k + 1, 1] = 1.0; A[2 * k + 1, 2] = -r2d[2 * k + 1]
+            wv = np.repeat(valid.astype(np.float64) + 1e-8, 2)
+            Aw = A * wv[:, None]
+            ref_s = np.linalg.solve(Aw.T @ A + np.eye(3) * 1e-4, Aw.T @ (rel_bp / sbp).reshape(-1))
+            ref = np.array([ref_s[0] * sbp, ref_s[1] * sbp, ref_s[2] * (sbp / s2d)])
+            abs3d = c3 + ref[None, :]
+            abs2d = np.concatenate([c2_norm, np.ones((21, 1))], axis=-1) * (c3[:, 2:3] + ref[2])
+            mixed = 0.5 * abs3d + 0.5 * abs2d
+            pm = (abs3d / np.maximum(0.1, abs3d[:, 2:3])) @ K_crop[:2].T
+            in2 = (pm[:, 0] >= 19.2) & (pm[:, 0] <= 364.8) & (pm[:, 1] >= 19.2) & (pm[:, 1] <= 364.8) & (abs3d[:, 2] > 0.001)
+            cam_mm = (np.where(in2[:, None], mixed, abs3d) * 1000.0) @ R
+            proj = (cam_mm / np.maximum(100.0, cam_mm[:, 2:3])) @ K_full[:2].T
+            unc_mm = u_m * 1000.0
+            p2_dict, p3_dict = {}, {}
+            for k, name in enumerate(LL_21_NAMES):
+                nx = float(np.clip(proj[k, 0] / aw, 0.0, 1.0))
+                ny = float(np.clip(proj[k, 1] / ah, 0.0, 1.0))
+                conf = float(np.clip(math.exp(-((max(0.0, unc_mm[k]) / 260.0) ** 2)), 0.05, 0.99))
+                p2_dict[name] = [round(nx, 5), round(ny, 5), round(conf, 3)]
+                p3_dict[name] = [round(float(cam_mm[k, 0]), 1), round(float(cam_mm[k, 1]), 1), round(float(cam_mm[k, 2]), 1), round(float(unc_mm[k]), 1)]
+
+        if plate_sess is not None:
+            ps = 320.0 / max(aw, ah)
+            pw, ph = int(round(aw * ps)), int(round(ah * ps))
+            pad_p = np.full((320, 320, 3), 114, dtype=np.uint8)
+            px, py = (320 - pw) // 2, (320 - ph) // 2
+            pad_p[py:py + ph, px:px + pw] = cv2.resize(rgb, (pw, ph))
+            pinp = ((pad_p.astype(np.float32) / 255.0).transpose(2, 0, 1)[None] - mean_p) / std_p
+            dets_p, logits_p = plate_sess.run(None, {plate_in: pinp})
+            probs = 1.0 / (1.0 + np.exp(-logits_p[0, :, 0]))
+            bi = int(np.argmax(probs))
+            if float(probs[bi]) >= 0.45:
+                cx_p, cy_p = float(dets_p[0, bi, 0]) * 320.0, float(dets_p[0, bi, 1]) * 320.0
+                bx = float(np.clip((cx_p - px) / ps / aw, 0.0, 1.0))
+                by = float(np.clip((cy_p - py) / ps / ah, 0.0, 1.0))
+                bar_arr = [round(bx, 5), round(by, 5), round(float(probs[bi]), 3)]
+
+        entry = {"t": ts_us, "p": p2_dict}
+        if p3_dict is not None:
+            entry["p3d"] = p3_dict
+        if bar_arr is not None:
+            entry["bar"] = bar_arr
+        frames_out.append(entry)
+
+    with open(trace_path, "w", encoding="utf-8") as f:
+        json.dump({"video": os.path.basename(video_path), "width": w, "height": h, "fps": fps, "frames": frames_out}, f)
+
+
 def extract_trace(video_path: str, trace_path: str, lift: str = "AUTO"):
+    import mediapipe as mp
     ensure_model()
 
     def make_det(mode):
@@ -561,7 +776,19 @@ def render_annotated_video(video_path: str, result_path: str, out_mp4: str):
                             mid_x = ((hip[0] + knee[0]) * 0.5) * out_w
                             mid_y = ((hip[1] + knee[1]) * 0.5) * out_h - 30 * sc
                             bg = (22, 163, 74, 230) if depth <= -2.0 else ((202, 138, 4, 230) if depth <= 2.5 else (30, 41, 59, 220))
-                            draw_pill(draw, mid_x, mid_y, format_signed_deg(depth), bg, font_callout, sc, out_w, out_h)
+                            ipf_cm = fr.get("ipfCm")
+                            if ipf_cm is not None:
+                                sign_cm = "+" if ipf_cm > 0.05 else ""
+                                lbl = f"{format_signed_deg(depth)} ({sign_cm}{ipf_cm:.1f} cm)"
+                            else:
+                                lbl = format_signed_deg(depth)
+                            draw_pill(draw, mid_x, mid_y, lbl, bg, font_callout, sc, out_w, out_h)
+                    crease = pose.get(f"{pref}ThighCrease") or pose.get("leftThighCrease") or pose.get("rightThighCrease")
+                    patella = pose.get(f"{pref}PatellaTop") or pose.get("leftPatellaTop") or pose.get("rightPatellaTop")
+                    if crease:
+                        jdot(crease, max(3, int(6.2 * sc)), (52, 211, 153, 250))
+                    if patella:
+                        jdot(patella, max(3, int(6.2 * sc)), (250, 204, 21, 250))
                     if fr["kAng"] is not None and hip and knee and ankle:
                         draw_joint_arc(draw, hip, knee, ankle, 34 * sc, out_w, out_h, sc)
                         draw_pill(draw, knee[0] * out_w + 44 * sc, knee[1] * out_h + 22 * sc, f"{int(fr['kAng'])}°", (14, 116, 144, 210), font_small, sc, out_w, out_h)
@@ -614,6 +841,8 @@ def main():
     parser.add_argument("video", help="Path to input .mp4 video")
     parser.add_argument("--lift", default="AUTO", choices=["AUTO", "SQUAT", "BENCH", "DEADLIFT"])
     parser.add_argument("--lang", default="EN", choices=["EN", "DE", "RU"])
+    parser.add_argument("--backend", default="nlf_onnx", choices=["nlf_onnx", "blazepose"])
+    parser.add_argument("--model-dir", default=MODEL_DIR, help="Directory holding exported FP16 ONNX models")
     args = parser.parse_args()
 
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -623,8 +852,12 @@ def main():
     out_mp4 = os.path.join(OUT_DIR, f"{stem}_analyzed.mp4")
     out_txt = os.path.join(OUT_DIR, f"{stem}_report.txt")
 
-    print(f"[1/3] Extracting BlazePose trace (~22 fps) from {args.video}...")
-    extract_trace(args.video, trace_path, args.lift)
+    if args.backend == "nlf_onnx":
+        print(f"[1/3] Extracting 3D NLF-L FP16 ONNX + plate trace (~22 fps) from {args.video}...")
+        extract_trace_nlf_onnx(args.video, trace_path, args.model_dir)
+    else:
+        print(f"[1/3] Extracting BlazePose trace (~22 fps) from {args.video}...")
+        extract_trace(args.video, trace_path, args.lift)
     print(f"[2/3] Running production Kotlin PowerliftingAnalyzer ({args.lift}, {args.lang})...")
     run_kotlin_analyzer(trace_path, result_path, args.lift, args.lang)
     with open(result_path, "r", encoding="utf-8") as f:

@@ -88,6 +88,17 @@
     <string name="stage_encoding_pct">Kodiere MP4 für Telegram (%1$d %%)…</string>
     <string name="stage_done">Fertig!</string>
     <string name="error_analysis_prefix">Fehler bei der Videoanalyse: %1$s</string>
+    <string name="error_models_not_ready">Die 3D-KI-Modelle wurden noch nicht heruntergeladen. Bitte warte, bis der einmalige Download abgeschlossen ist.</string>
+
+    <!-- On-Start FP16 Model Pack Download -->
+    <string name="ui_waiting_for_models_button">Lade 3D-KI-Modelle…</string>
+    <string name="ui_model_pack_title">3D-Biomechanik-Modellpaket (FP16)</string>
+    <string name="ui_model_pack_checking">Prüfe lokale KI-Modelle…</string>
+    <string name="ui_model_pack_downloading">Lade %1$s (%2$d/%3$d) • %4$s / %5$s MB</string>
+    <string name="ui_model_pack_offline_note">Einmaliger Download (~307 MB). Danach 100 % offline nutzbar.</string>
+    <string name="ui_model_pack_error">Download fehlgeschlagen: %1$s</string>
+    <string name="ui_model_pack_retry">Erneut versuchen</string>
+    <string name="ui_model_download_cancelled">Download pausiert. Tippe auf Erneut versuchen zum Fortsetzen.</string>
 
     <!-- Video HUD -->
     <string name="hud_rep_active">Wdh. %1$d/%2$d • %3$s</string>
@@ -115,6 +126,7 @@
     <string name="report_squat_depth_borderline">an der Parallelen</string>
     <string name="report_squat_depth_above">über Parallel</string>
     <string name="report_squat_depth_line">  • Tiefe: %1$s (%2$s)</string>
+    <string name="report_squat_ipf_surface_suffix"> | IPF-Oberfläche: %1$s %2$s</string>
     <string name="report_squat_torso_line">  • Max. Oberkörperneigung: %1$d° | Knie: %2$s°</string>
     <string name="report_bench_pause_line">  • Brustpause: %1$s%2$s | Ellbogen-Lockout: %3$s°</string>
     <string name="report_bench_forearm_line">  • Unterarm-Abweichung: %1$d°%2$s</string>

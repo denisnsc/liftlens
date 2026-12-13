@@ -16,9 +16,10 @@ internal object DeadliftOverlay {
         canvas: Canvas,
         styles: OverlayStyles,
         pose: PoseLandmarks,
+        frame: AnalyzedFrame,
         activeSide: BodySide
     ) {
-        styles.drawFullBodySkeleton(canvas, pose, activeSide)
+        styles.drawFullBodySkeleton(canvas, pose, activeSide, frame.pose3d)
 
         val hip = pose.hip(activeSide) ?: pose.leftHip ?: pose.rightHip
         val shoulder = pose.shoulder(activeSide) ?: pose.leftShoulder ?: pose.rightShoulder

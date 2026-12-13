@@ -26,9 +26,10 @@ data class PipelineOutput(
 )
 
 /**
- * End-to-end offline analysis pipeline:
- * 1) Hardware decode + ML Kit Pose Accurate (0% -> 55%)
- * 2) Multi-rep biomechanics & IPF rule evaluation (55% -> 62%)
+ * End-to-end offline 3D analysis pipeline:
+ * 0) Verify downloaded FP16 ONNX models are cached locally
+ * 1) Two-pass hardware decode + YOLOX locked envelope + NLF-L 3D pose + RF-DETR plate detector (0% -> 55%)
+ * 2) Native 3D multi-rep biomechanics & IPF rule evaluation (55% -> 62%)
  * 3) Hardware OpenGL overlay rendering + H.264 MP4 encoding + audio copy (62% -> 100%)
  */
 object VideoAnalysisPipeline {
@@ -41,6 +42,10 @@ object VideoAnalysisPipeline {
     ): PipelineOutput = withContext(Dispatchers.Default) {
         val localizedCtx = LocaleManager.localizedContext(context, config.language)
         val texts = AndroidTextProvider(localizedCtx)
+
+        if (!ModelManager.isReady(context)) {
+            error(localizedCtx.getString(R.string.error_models_not_ready))
+        }
 
         onProgress(AnalysisProgress(localizedCtx.getString(R.string.stage_reading_metadata), 0.02f))
         val metadata = PoseFrameExtractor.readMetadata(context, inputUri)

@@ -1,7 +1,9 @@
 package com.liftlens.app.domain.biomechanics
 
 import com.liftlens.app.domain.model.Point2D
+import com.liftlens.app.domain.model.Point3D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -193,6 +195,10 @@ object SignalSmoothing {
         val rHeel = smoothJoint { it.rightHeel }
         val lFoot = smoothJoint { it.leftFootIndex }
         val rFoot = smoothJoint { it.rightFootIndex }
+        val lCrease = smoothJoint { it.leftThighCrease }
+        val rCrease = smoothJoint { it.rightThighCrease }
+        val lPatella = smoothJoint { it.leftPatellaTop }
+        val rPatella = smoothJoint { it.rightPatellaTop }
 
         return List(n) { i ->
             if (poses[i] == null && ls[i] == null && rs[i] == null && lh[i] == null && rh[i] == null) {
@@ -215,9 +221,127 @@ object SignalSmoothing {
                     leftHeel = lHeel[i],
                     rightHeel = rHeel[i],
                     leftFootIndex = lFoot[i],
-                    rightFootIndex = rFoot[i]
+                    rightFootIndex = rFoot[i],
+                    leftThighCrease = lCrease[i],
+                    rightThighCrease = rCrease[i],
+                    leftPatellaTop = lPatella[i],
+                    rightPatellaTop = rPatella[i]
                 )
             }
+        }
+    }
+
+    /**
+     * Smooth a nullable 3D point series using inverse-uncertainty weights over a symmetric
+     * timestamp-bounded window. Preserves each frame's calibrated raw `uncMm` so occluded
+     * points never falsely appear high-confidence.
+     */
+    fun smoothPoints3DByTime(
+        points: List<Point3D?>,
+        timestampsUs: LongArray,
+        radius: Int = 2,
+        maxGapUs: Long = 220_000L
+    ): List<Point3D?> {
+        if (points.size <= 2 || radius <= 0) return points
+        val out = arrayOfNulls<Point3D>(points.size)
+        for (i in points.indices) {
+            val center = points[i] ?: continue
+            var leftContig = 0
+            while (leftContig < radius && i - leftContig - 1 >= 0) {
+                val idx = i - leftContig - 1
+                if (points[idx] == null || abs(timestampsUs[i] - timestampsUs[idx]) > maxGapUs) break
+                leftContig++
+            }
+            var rightContig = 0
+            while (rightContig < radius && i + rightContig + 1 < points.size) {
+                val idx = i + rightContig + 1
+                if (points[idx] == null || abs(timestampsUs[idx] - timestampsUs[i]) > maxGapUs) break
+                rightContig++
+            }
+            val effRadius = min(leftContig, rightContig)
+            var sx = 0f
+            var sy = 0f
+            var sz = 0f
+            var wSum = 0f
+            for (j in (i - effRadius)..(i + effRadius)) {
+                val pt = points[j] ?: continue
+                val invUnc = 100f / pt.uncMm.coerceAtLeast(35f)
+                val w = (effRadius + 1 - abs(j - i)).toFloat() * invUnc
+                sx += pt.xMm * w
+                sy += pt.yMm * w
+                sz += pt.zMm * w
+                wSum += w
+            }
+            out[i] = if (wSum > 0f) {
+                Point3D(sx / wSum, sy / wSum, sz / wSum, center.uncMm)
+            } else {
+                center
+            }
+        }
+        return out.toList()
+    }
+
+    /**
+     * Smooth all 21 3D landmarks across the sequence without bleeding across gaps or altering raw uncertainty.
+     */
+    fun smoothPose3DSequenceByTime(
+        poses3d: List<PoseLandmarks3D?>,
+        timestampsUs: LongArray,
+        radius: Int = 2,
+        maxGapUs: Long = 220_000L
+    ): List<PoseLandmarks3D?> {
+        if (poses3d.isEmpty() || poses3d.all { it == null }) return poses3d
+        val n = poses3d.size
+        fun smoothJoint(selector: (PoseLandmarks3D) -> Point3D?): List<Point3D?> {
+            val raw = List(n) { idx -> poses3d[idx]?.let(selector) }
+            return smoothPoints3DByTime(raw, timestampsUs, radius = radius, maxGapUs = maxGapUs)
+        }
+        val nose = smoothJoint { it.nose }
+        val ls = smoothJoint { it.leftShoulder }
+        val rs = smoothJoint { it.rightShoulder }
+        val le = smoothJoint { it.leftElbow }
+        val re = smoothJoint { it.rightElbow }
+        val lw = smoothJoint { it.leftWrist }
+        val rw = smoothJoint { it.rightWrist }
+        val lh = smoothJoint { it.leftHip }
+        val rh = smoothJoint { it.rightHip }
+        val lk = smoothJoint { it.leftKnee }
+        val rk = smoothJoint { it.rightKnee }
+        val la = smoothJoint { it.leftAnkle }
+        val ra = smoothJoint { it.rightAnkle }
+        val lHeel = smoothJoint { it.leftHeel }
+        val rHeel = smoothJoint { it.rightHeel }
+        val lFoot = smoothJoint { it.leftFootIndex }
+        val rFoot = smoothJoint { it.rightFootIndex }
+        val lCrease = smoothJoint { it.leftThighCrease }
+        val rCrease = smoothJoint { it.rightThighCrease }
+        val lPatella = smoothJoint { it.leftPatellaTop }
+        val rPatella = smoothJoint { it.rightPatellaTop }
+
+        return List(n) { i ->
+            if (poses3d[i] == null) null else PoseLandmarks3D(
+                nose = nose[i],
+                leftShoulder = ls[i],
+                rightShoulder = rs[i],
+                leftElbow = le[i],
+                rightElbow = re[i],
+                leftWrist = lw[i],
+                rightWrist = rw[i],
+                leftHip = lh[i],
+                rightHip = rh[i],
+                leftKnee = lk[i],
+                rightKnee = rk[i],
+                leftAnkle = la[i],
+                rightAnkle = ra[i],
+                leftHeel = lHeel[i],
+                rightHeel = rHeel[i],
+                leftFootIndex = lFoot[i],
+                rightFootIndex = rFoot[i],
+                leftThighCrease = lCrease[i],
+                rightThighCrease = rCrease[i],
+                leftPatellaTop = lPatella[i],
+                rightPatellaTop = rPatella[i]
+            )
         }
     }
 

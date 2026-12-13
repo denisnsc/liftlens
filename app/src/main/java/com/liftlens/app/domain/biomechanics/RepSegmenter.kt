@@ -76,14 +76,21 @@ object RepSegmenter {
         }
         if (candidates.isEmpty()) return emptyList()
 
-        // Step 2: Merge nearby candidates (keep highest peak within minSeparationUs)
+        // Step 2: Merge nearby candidates OR two ripples on the same lockout/pause plateau
+        // (no true valley between them) so a long >0.85s deadlift hold never self-cancels in Step 3.
         val mergedPeaks = mutableListOf<Int>()
         for (idx in candidates) {
             if (mergedPeaks.isEmpty()) {
                 mergedPeaks += idx
             } else {
                 val last = mergedPeaks.last()
-                if (timestampsUs[idx] - timestampsUs[last] < minSeparationUs) {
+                val closeInTime = (timestampsUs[idx] - timestampsUs[last]) < minSeparationUs
+                var minBetween = min(signal[last], signal[idx])
+                for (j in last..idx) {
+                    if (validMask[j] && signal[j] < minBetween) minBetween = signal[j]
+                }
+                val samePlateau = (min(signal[last], signal[idx]) - minBetween) < effectiveMinRom * 0.40f
+                if (closeInTime || samePlateau) {
                     if (signal[idx] > signal[last]) {
                         mergedPeaks[mergedPeaks.lastIndex] = idx
                     }

@@ -66,12 +66,19 @@ object TechniqueReportGenerator {
                             depth <= 2.5f -> "report_squat_depth_borderline"
                             else -> "report_squat_depth_above"
                         }
+                        val ipfSuffix = rep.squatIpfSurfaceDepthCm?.let { ipfCm ->
+                            texts.get(
+                                "report_squat_ipf_surface_suffix",
+                                BiomechanicsCommon.formatSignedCm(ipfCm),
+                                cmU
+                            )
+                        } ?: ""
                         sb.appendLine(
                             texts.get(
                                 "report_squat_depth_line",
                                 BiomechanicsCommon.formatSignedDeg(depth),
                                 texts.get(depthDescKey)
-                            )
+                            ) + ipfSuffix
                         )
                     }
                     rep.maxTorsoLeanDeg?.let {

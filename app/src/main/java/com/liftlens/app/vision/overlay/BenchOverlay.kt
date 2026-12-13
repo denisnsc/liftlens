@@ -38,11 +38,13 @@ internal object BenchOverlay {
         }
 
         if (cameraView == CameraView.PROFILE) {
-            styles.drawFullBodySkeleton(canvas, pose, activeSide)
+            styles.drawFullBodySkeleton(canvas, pose, activeSide, frame.pose3d)
 
+            val wristReliable = frame.pose3d?.wrist(activeSide)?.isReliable() ?: true
+            val elbowReliable = frame.pose3d?.elbow(activeSide)?.isReliable() ?: true
             val elbow = pose.elbow(activeSide) ?: pose.leftElbow ?: pose.rightElbow
             val wrist = pose.wrist(activeSide) ?: pose.leftWrist ?: pose.rightWrist
-            if (isValidForearm(elbow, wrist)) {
+            if (wristReliable && elbowReliable && isValidForearm(elbow, wrist)) {
                 val ex = elbow!!.x * styles.width
                 val ey = elbow.y * styles.height
                 canvas.drawLine(ex, ey - styles.height * 0.18f, ex, ey + styles.height * 0.04f, styles.parallelLinePaint)

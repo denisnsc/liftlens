@@ -88,6 +88,17 @@
     <string name="stage_encoding_pct">Кодируем MP4 для Telegram (%1$d%%)…</string>
     <string name="stage_done">Готово!</string>
     <string name="error_analysis_prefix">Ошибка анализа видео: %1$s</string>
+    <string name="error_models_not_ready">3D ИИ-модели ещё не загружены. Дождись окончания однократной загрузки.</string>
+
+    <!-- On-Start FP16 Model Pack Download -->
+    <string name="ui_waiting_for_models_button">Загрузка 3D ИИ-моделей…</string>
+    <string name="ui_model_pack_title">Пакет 3D-моделей биомеханики (FP16)</string>
+    <string name="ui_model_pack_checking">Проверяем локальные ИИ-модели…</string>
+    <string name="ui_model_pack_downloading">Загрузка %1$s (%2$d/%3$d) • %4$s / %5$s МБ</string>
+    <string name="ui_model_pack_offline_note">Однократная загрузка (~307 МБ). После сохранения работает 100% офлайн.</string>
+    <string name="ui_model_pack_error">Ошибка загрузки: %1$s</string>
+    <string name="ui_model_pack_retry">Повторить загрузку</string>
+    <string name="ui_model_download_cancelled">Загрузка приостановлена. Нажми «Повторить загрузку» для продолжения.</string>
 
     <!-- Video HUD -->
     <string name="hud_rep_active">Повтор %1$d/%2$d • %3$s</string>
@@ -115,6 +126,7 @@
     <string name="report_squat_depth_borderline">на грани параллели</string>
     <string name="report_squat_depth_above">выше параллели</string>
     <string name="report_squat_depth_line">  • Глубина: %1$s (%2$s)</string>
+    <string name="report_squat_ipf_surface_suffix"> | Поверхность IPF: %1$s %2$s</string>
     <string name="report_squat_torso_line">  • Макс. наклон корпуса: %1$d° | Колено: %2$s°</string>
     <string name="report_bench_pause_line">  • Пауза на груди: %1$s%2$s | Локаут локтей: %3$s°</string>
     <string name="report_bench_forearm_line">  • Отклонение предплечья: %1$d°%2$s</string>

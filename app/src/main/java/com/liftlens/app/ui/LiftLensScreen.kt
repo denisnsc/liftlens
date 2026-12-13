@@ -80,6 +80,7 @@ import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.SetAnalysisResult
 import com.liftlens.app.domain.model.Verdict
 import com.liftlens.app.share.TelegramShareHelper
+import com.liftlens.app.vision.ModelPackState
 import com.liftlens.app.ui.theme.AccentCyan
 import com.liftlens.app.ui.theme.AccentOrange
 import com.liftlens.app.ui.theme.BgDark
@@ -168,6 +169,14 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            if (state.modelState !is ModelPackState.Ready) {
+                ModelPackDownloadCard(
+                    modelState = state.modelState,
+                    onRetry = { viewModel.ensureModelsReadyOnStart() },
+                    onCancel = { viewModel.cancelModelDownload() }
+                )
+            }
+
             when {
                 state.inputVideoUri == null -> {
                     EmptyPickerHero(onPickVideo = { launchPicker() })
@@ -284,6 +293,127 @@ private fun LanguageSwitcher(
                         color = if (isSelected) Color(0xFF06202A) else TextSecondary
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelPackDownloadCard(
+    modelState: ModelPackState,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val isError = modelState is ModelPackState.Error
+    val borderColor = if (isError) VerdictRed.copy(alpha = 0.55f) else AccentCyan.copy(alpha = 0.45f)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (isError) Icons.Default.Warning else Icons.Default.Download,
+                    contentDescription = null,
+                    tint = if (isError) VerdictRed else AccentCyan,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = stringResource(R.string.ui_model_pack_title),
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp
+                )
+            }
+
+            when (modelState) {
+                is ModelPackState.Checking -> {
+                    Text(
+                        text = stringResource(R.string.ui_model_pack_checking),
+                        color = TextSecondary,
+                        fontSize = 12.5.sp
+                    )
+                    LinearProgressIndicator(
+                        color = AccentCyan,
+                        trackColor = SurfaceElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                }
+
+                is ModelPackState.Downloading -> {
+                    val dlMb = modelState.downloadedBytes / (1024f * 1024f)
+                    val totMb = modelState.totalBytes / (1024f * 1024f)
+                    Text(
+                        text = stringResource(
+                            R.string.ui_model_pack_downloading,
+                            modelState.currentModelName,
+                            modelState.currentModelIndex,
+                            modelState.totalModels,
+                            String.format(Locale.US, "%.0f", dlMb),
+                            String.format(Locale.US, "%.0f", totMb)
+                        ),
+                        color = TextSecondary,
+                        fontSize = 12.5.sp
+                    )
+                    LinearProgressIndicator(
+                        progress = { modelState.fraction },
+                        color = AccentCyan,
+                        trackColor = SurfaceElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ui_model_pack_offline_note),
+                            color = TextSecondary,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = onCancel,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(stringResource(R.string.ui_cancel_button), fontSize = 12.sp, color = TextSecondary)
+                        }
+                    }
+                }
+
+                is ModelPackState.Error -> {
+                    Text(
+                        text = stringResource(R.string.ui_model_pack_error, modelState.message),
+                        color = VerdictRed,
+                        fontSize = 12.5.sp
+                    )
+                    Button(
+                        onClick = onRetry,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF06202A)),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.ui_model_pack_retry), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+
+                is ModelPackState.Ready -> Unit
             }
         }
     }
@@ -462,8 +592,10 @@ private fun SetupAndLaunchSection(
         }
     }
 
+    val modelsReady = state.modelState is ModelPackState.Ready
     Button(
         onClick = onStartAnalysis,
+        enabled = modelsReady,
         colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = Color(0xFF06202A)),
         shape = RoundedCornerShape(16.dp),
         contentPadding = PaddingValues(vertical = 16.dp),
@@ -471,7 +603,11 @@ private fun SetupAndLaunchSection(
     ) {
         Icon(Icons.Default.PlayArrow, contentDescription = null)
         Spacer(Modifier.width(8.dp))
-        Text(stringResource(R.string.ui_analyze_button), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Text(
+            stringResource(if (modelsReady) R.string.ui_analyze_button else R.string.ui_waiting_for_models_button),
+            fontWeight = FontWeight.Bold,
+            fontSize = 16.sp
+        )
     }
 
     OutlinedButton(
@@ -879,17 +1015,23 @@ private fun RepBreakdownCard(
             ) {
                 when (liftType) {
                     LiftType.SQUAT, LiftType.AUTO -> {
+                        val depthDisplay = rep.squatDepthDeg?.let { d ->
+                            val degStr = PowerliftingAnalyzer.formatSignedDeg(d)
+                            rep.squatIpfSurfaceDepthCm?.let { cm ->
+                                "$degStr (${com.liftlens.app.domain.biomechanics.common.BiomechanicsCommon.formatSignedCm(cm)} $cmU)"
+                            } ?: degStr
+                        } ?: "—"
                         MetricTile(
                             label = stringResource(R.string.ui_tile_parallel),
-                            value = rep.squatDepthDeg?.let { PowerliftingAnalyzer.formatSignedDeg(it) } ?: "—",
+                            value = depthDisplay,
                             accent = vColor,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1.15f)
                         )
                         MetricTile(
                             label = stringResource(R.string.ui_tile_torso),
                             value = rep.maxTorsoLeanDeg?.let { "${it.toInt()}°" } ?: "—",
                             accent = AccentCyan,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(0.95f)
                         )
                     }
                     LiftType.BENCH -> {

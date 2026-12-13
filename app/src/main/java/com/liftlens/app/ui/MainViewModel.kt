@@ -14,6 +14,8 @@ import com.liftlens.app.domain.model.SetAnalysisResult
 import com.liftlens.app.localization.AndroidTextProvider
 import com.liftlens.app.localization.LocaleManager
 import com.liftlens.app.vision.AnalysisProgress
+import com.liftlens.app.vision.ModelManager
+import com.liftlens.app.vision.ModelPackState
 import com.liftlens.app.vision.VideoAnalysisPipeline
 import com.liftlens.app.vision.VideoMetadata
 import kotlinx.coroutines.CancellationException
@@ -31,6 +33,7 @@ data class MainUiState(
     val inputVideoUri: Uri? = null,
     val inputFromTelegram: Boolean = false,
     val config: AnalysisConfig = AnalysisConfig(),
+    val modelState: ModelPackState = ModelPackState.Checking,
     val isAnalyzing: Boolean = false,
     val progress: AnalysisProgress = AnalysisProgress("", 0f),
     val result: SetAnalysisResult? = null,
@@ -50,8 +53,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var analysisJob: Job? = null
+    private var modelDownloadJob: Job? = null
     private var cachedRawFrames: List<RawFrameData>? = null
     private var cachedMetadata: VideoMetadata? = null
+
+    init {
+        ensureModelsReadyOnStart()
+    }
+
+    /**
+     * Checks locally cached FP16 ONNX models on app launch and automatically downloads
+     * missing models once for offline 3D analysis.
+     */
+    fun ensureModelsReadyOnStart() {
+        if (modelDownloadJob?.isActive == true) return
+        val app = getApplication<Application>()
+        if (ModelManager.isReady(app)) {
+            _uiState.update { it.copy(modelState = ModelPackState.Ready) }
+            return
+        }
+        modelDownloadJob = viewModelScope.launch {
+            ModelManager.ensureModelsDownloaded(app) { state ->
+                _uiState.update { it.copy(modelState = state) }
+            }
+        }
+    }
+
+    fun cancelModelDownload() {
+        modelDownloadJob?.cancel()
+        val localizedCtx = LocaleManager.localizedContext(getApplication(), _uiState.value.config.language)
+        _uiState.update {
+            it.copy(modelState = ModelPackState.Error(localizedCtx.getString(R.string.ui_model_download_cancelled)))
+        }
+    }
 
     fun selectLanguage(language: AppLanguage) {
         val newConfig = _uiState.value.config.copy(language = language)
@@ -138,6 +172,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val uri = state.inputVideoUri ?: return
         val localizedCtx = LocaleManager.localizedContext(getApplication(), state.config.language)
+        if (!ModelManager.isReady(getApplication())) {
+            ensureModelsReadyOnStart()
+            _uiState.update {
+                it.copy(errorMessage = localizedCtx.getString(R.string.error_models_not_ready))
+            }
+            return
+        }
         analysisJob?.cancel()
 
         _uiState.update {
@@ -196,7 +237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cachedRawFrames = null
         cachedMetadata = null
         _uiState.update {
-            MainUiState(config = it.config)
+            MainUiState(config = it.config, modelState = it.modelState)
         }
     }
 

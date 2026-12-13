@@ -51,7 +51,7 @@ class OverlayRenderer(
             when (result.detectedLift) {
                 LiftType.SQUAT, LiftType.AUTO -> SquatOverlay.drawSkeleton(canvas, styles, frame.pose, frame, result.activeSide)
                 LiftType.BENCH -> BenchOverlay.drawSkeleton(canvas, styles, frame.pose, frame, result.activeSide, result.cameraView)
-                LiftType.DEADLIFT -> DeadliftOverlay.drawSkeleton(canvas, styles, frame.pose, result.activeSide)
+                LiftType.DEADLIFT -> DeadliftOverlay.drawSkeleton(canvas, styles, frame.pose, frame, result.activeSide)
             }
         }
         if (config.drawAngles && frame.pose != null) {

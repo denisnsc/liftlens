@@ -5,6 +5,7 @@ import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import kotlin.math.abs
 
 /**
@@ -95,8 +96,43 @@ object LiftClassifier {
     fun classifyLift(
         poses: List<PoseLandmarks?>,
         activeSide: BodySide,
-        aspectRatio: Float
+        aspectRatio: Float,
+        poses3d: List<PoseLandmarks3D?> = emptyList()
     ): LiftType {
+        // 1. Native 3D viewpoint-invariant classification when metric 3D poses are available.
+        //    Empirically across side, front, and foot-end camera angles, supine bench torso angle
+        //    from vertical is 80-95° while squat/deadlift is 10-35° (~60° separation margin).
+        if (poses3d.isNotEmpty()) {
+            val torso3dAngles = mutableListOf<Float>()
+            val wristBelowShoulder3d = mutableListOf<Float>()
+            for (p3 in poses3d) {
+                if (p3 == null) continue
+                val sh = Geometry3DUtils.pickReliable(p3.leftShoulder, p3.rightShoulder, maxUncMm = 280f)
+                val hip = Geometry3DUtils.pickReliable(p3.leftHip, p3.rightHip, maxUncMm = 280f)
+                if (sh != null && hip != null) {
+                    torso3dAngles += Geometry3DUtils.angleFromVerticalUp3DDeg(hip, sh)
+                    val wrist = Geometry3DUtils.pickReliable(p3.leftWrist, p3.rightWrist, maxUncMm = 260f)
+                    if (wrist != null) {
+                        val torsoMm = Geometry3DUtils.distanceMm(sh, hip).coerceAtLeast(150f)
+                        wristBelowShoulder3d += (wrist.yMm - sh.yMm) / torsoMm
+                    }
+                }
+            }
+            if (torso3dAngles.size >= 5) {
+                torso3dAngles.sort()
+                val medianTorso3d = torso3dAngles[torso3dAngles.size / 2]
+                if (medianTorso3d >= 55f) {
+                    return LiftType.BENCH
+                }
+                if (wristBelowShoulder3d.size >= 5) {
+                    wristBelowShoulder3d.sort()
+                    val medianWrist3d = wristBelowShoulder3d[wristBelowShoulder3d.size / 2]
+                    return if (medianWrist3d > 0.45f) LiftType.DEADLIFT else LiftType.SQUAT
+                }
+            }
+        }
+
+        // 2. Fallback 2D classification for legacy 2D traces / tests
         val torsoAngles = mutableListOf<Float>()
         val wristBelowShoulderNorm = mutableListOf<Float>()
 

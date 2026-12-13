@@ -1,5 +1,6 @@
 package com.liftlens.app.domain.biomechanics.squat
 
+import com.liftlens.app.domain.biomechanics.Geometry3DUtils
 import com.liftlens.app.domain.biomechanics.GeometryUtils
 import com.liftlens.app.domain.biomechanics.RepSegmenter
 import com.liftlens.app.domain.biomechanics.SignalSmoothing
@@ -11,6 +12,7 @@ import com.liftlens.app.domain.model.BodySide
 import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.Verdict
 import kotlin.math.abs
@@ -62,13 +64,85 @@ object SquatAnalyzer {
         }
     }
 
+    /**
+     * Rejects phantom standing bar bumps / rack-plate glitches where the lifter is observed
+     * standing completely upright throughout the turnaround bottom window.
+     * If knees/hips are occluded at the bottom (no bottom observations), keeps the rep so
+     * [evaluateRep] accurately reports [Verdict.INSUFFICIENT_DATA].
+     */
+    internal fun isValidRepSegment(
+        seg: RepSegmenter.RawRepSegment,
+        poses: List<PoseLandmarks?>,
+        timestampsUs: LongArray,
+        activeSide: BodySide,
+        aspectRatio: Float,
+        poses3d: List<PoseLandmarks3D?> = emptyList()
+    ): Boolean {
+        val turnTs = timestampsUs[seg.turnaroundIdx]
+        var bottomObserved = 0
+        var minBottomKneeDeg = Float.POSITIVE_INFINITY
+        var minBottomDepthDeg = Float.POSITIVE_INFINITY
+
+        for (i in seg.startIdx..seg.endIdx) {
+            if (abs(timestampsUs[i] - turnTs) > BOTTOM_WINDOW_HALF_US) continue
+            val p3 = poses3d.getOrNull(i)
+            if (p3 != null) {
+                val k3 = Geometry3DUtils.kneeAngle3DDeg(p3, activeSide)
+                val d3 = compute3DDepthDeg(p3, activeSide)
+                if (k3 != null || d3 != null) bottomObserved++
+                if (k3 != null && k3 < minBottomKneeDeg) minBottomKneeDeg = k3
+                if (d3 != null && d3 < minBottomDepthDeg) minBottomDepthDeg = d3
+                continue
+            }
+            val p = poses[i] ?: continue
+            val k2 = BiomechanicsCommon.kneeAngleDeg(p, activeSide, aspectRatio)
+            val h = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
+            val k = p.knee(activeSide) ?: p.leftKnee ?: p.rightKnee
+            val d2 = if (h != null && k != null) GeometryUtils.squatHipToParallelSignedDeg(h, k, aspectRatio) else null
+            if (k2 != null || d2 != null) bottomObserved++
+            if (k2 != null && k2 < minBottomKneeDeg) minBottomKneeDeg = k2
+            if (d2 != null && d2 < minBottomDepthDeg) minBottomDepthDeg = d2
+        }
+        // Only reject when bottom landmarks ARE directly observed AND prove the lifter stood upright
+        if (bottomObserved >= 2 &&
+            minBottomDepthDeg.isFinite() && minBottomDepthDeg > 55f &&
+            (!minBottomKneeDeg.isFinite() || minBottomKneeDeg > 145f)
+        ) {
+            return false
+        }
+        return true
+    }
+
     internal fun computeFrameAngles(
         pose: PoseLandmarks,
         side: BodySide,
         cameraView: CameraView,
         aspectRatio: Float,
-        calibratedFemurNormY: Float
+        calibratedFemurNormY: Float,
+        pose3d: PoseLandmarks3D? = null
     ): FrameAngles {
+        if (pose3d != null) {
+            val depth3d = compute3DDepthDeg(pose3d, side)
+            val ipfCm = compute3DIpfSurfaceDepthCm(pose3d, side)
+            val sh3 = Geometry3DUtils.pickReliable(pose3d.leftShoulder, pose3d.rightShoulder)
+            val hip3 = Geometry3DUtils.pickReliable(pose3d.leftHip, pose3d.rightHip)
+            val torsoLean3d = if (sh3 != null && hip3 != null) {
+                Geometry3DUtils.angleFromVerticalUp3DDeg(hip3, sh3)
+            } else null
+            val knee3d = Geometry3DUtils.kneeAngle3DDeg(pose3d, side)
+            if (depth3d != null || torsoLean3d != null || knee3d != null) {
+                return FrameAngles(
+                    primaryAngleDeg = depth3d ?: computeSymmetricOrSideDepth(pose, side, cameraView, aspectRatio, calibratedFemurNormY),
+                    secondaryAngleDeg = torsoLean3d ?: run {
+                        val s = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
+                        val h = pose.hip(side) ?: pose.leftHip ?: pose.rightHip
+                        if (h != null && s != null) GeometryUtils.angleFromVerticalUpDeg(h, s, aspectRatio) else null
+                    },
+                    kneeAngleDeg = knee3d ?: BiomechanicsCommon.kneeAngleDeg(pose, side, aspectRatio),
+                    ipfSurfaceDepthCm = ipfCm
+                )
+            }
+        }
         val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
         val hip = pose.hip(side) ?: pose.leftHip ?: pose.rightHip
         val depthDeg = computeSymmetricOrSideDepth(pose, side, cameraView, aspectRatio, calibratedFemurNormY)
@@ -76,7 +150,7 @@ object SquatAnalyzer {
             GeometryUtils.angleFromVerticalUpDeg(hip, shoulder, aspectRatio)
         } else null
         val kneeAngle = BiomechanicsCommon.kneeAngleDeg(pose, side, aspectRatio)
-        return FrameAngles(depthDeg, torsoLeanDeg, kneeAngle)
+        return FrameAngles(depthDeg, torsoLeanDeg, kneeAngle, null)
     }
 
     internal fun evaluateRep(
@@ -90,16 +164,34 @@ object SquatAnalyzer {
         calibratedFemurNormY: Float,
         common: RepCommonStats,
         strictIpf: Boolean,
-        texts: TextProvider
+        texts: TextProvider,
+        rawPoses3d: List<PoseLandmarks3D?> = emptyList(),
+        smoothedPoses3d: List<PoseLandmarks3D?> = emptyList()
     ): RepMetrics {
         val issues = mutableListOf<String>()
         val highlights = mutableListOf<String>()
 
         // 1. Collect bottom-window depth samples strictly within [seg.startIdx..seg.endIdx]
         val turnTs = timestampsUs[seg.turnaroundIdx]
-        val bottomDepthSamples = mutableListOf<DepthSample>()
+        val bottomDepthSamples3d = mutableListOf<Float>()
+        val bottomIpfSurfaceSamplesCm = mutableListOf<Float>()
+        val bottomDepthSamples2d = mutableListOf<DepthSample>()
+        var occludedBottomFrames = 0
+        var totalBottom3dFrames = 0
+
         for (i in seg.startIdx..seg.endIdx) {
             if (abs(timestampsUs[i] - turnTs) > BOTTOM_WINDOW_HALF_US) continue
+            val p3 = rawPoses3d.getOrNull(i)
+            if (p3 != null) {
+                totalBottom3dFrames++
+                val d3 = compute3DDepthDeg(p3, activeSide)
+                if (d3 != null) {
+                    bottomDepthSamples3d += d3
+                } else {
+                    occludedBottomFrames++
+                }
+                compute3DIpfSurfaceDepthCm(p3, activeSide)?.let { bottomIpfSurfaceSamplesCm += it }
+            }
             val sample = measureInRepDepth(
                 rawPoses = rawSubjectPoses,
                 timestampsUs = timestampsUs,
@@ -111,21 +203,50 @@ object SquatAnalyzer {
                 aspectRatio = aspectRatio,
                 calibratedFemurNormY = calibratedFemurNormY
             )
-            if (sample != null) bottomDepthSamples += sample
+            if (sample != null) bottomDepthSamples2d += sample
         }
 
-        // Compute moving median strictly over DIRECTLY OBSERVED hip-knee pairs so an isolated
-        // bad knee coordinate cannot infect adjacent interpolated frames.
-        val observedDepths = bottomDepthSamples.filter { it.directlyObserved }.map { it.deg }
-        val depthValue: Float? = if (observedDepths.size >= MIN_OBSERVED_DEPTH_SAMPLES) {
-            SignalSmoothing.movingMedian3(observedDepths).minOrNull()
+        val used3D = bottomDepthSamples3d.size >= MIN_OBSERVED_DEPTH_SAMPLES
+        val occluded3D = totalBottom3dFrames >= MIN_OBSERVED_DEPTH_SAMPLES && !used3D
+
+        // In 3D mode, use calibrated 3D depth; if 3D landmarks were heavily occluded at bottom,
+        // avoid hallucinating 2D depth from occluded estimates — report INSUFFICIENT_DATA.
+        val depthValue: Float? = when {
+            used3D -> SignalSmoothing.movingMedian3(bottomDepthSamples3d).minOrNull()
+            occluded3D -> null
+            else -> {
+                val observedDepths = bottomDepthSamples2d.filter { it.directlyObserved }.map { it.deg }
+                if (observedDepths.size >= MIN_OBSERVED_DEPTH_SAMPLES) {
+                    SignalSmoothing.movingMedian3(observedDepths).minOrNull()
+                } else null
+            }
+        }
+
+        val ipfSurfaceDepthCm: Float? = if (bottomIpfSurfaceSamplesCm.size >= MIN_OBSERVED_DEPTH_SAMPLES) {
+            SignalSmoothing.movingMedian3(bottomIpfSurfaceSamplesCm).minOrNull()
         } else null
 
         var maxTorsoLean = 0f
         var minKneeDeg = Float.POSITIVE_INFINITY
         val bottomLeans = mutableListOf<Float>()
+        var has3DTorso = false
 
         for (i in seg.startIdx..seg.endIdx) {
+            val p3 = smoothedPoses3d.getOrNull(i)
+            if (p3 != null) {
+                val sh3 = Geometry3DUtils.pickReliable(p3.leftShoulder, p3.rightShoulder)
+                val hip3 = Geometry3DUtils.pickReliable(p3.leftHip, p3.rightHip)
+                if (sh3 != null && hip3 != null) {
+                    has3DTorso = true
+                    val lean = Geometry3DUtils.angleFromVerticalUp3DDeg(hip3, sh3)
+                    if (lean > maxTorsoLean) maxTorsoLean = lean
+                    if (abs(timestampsUs[i] - turnTs) <= BOTTOM_WINDOW_HALF_US) bottomLeans += lean
+                }
+                Geometry3DUtils.kneeAngle3DDeg(p3, activeSide)?.let { kneeAng ->
+                    if (kneeAng < minKneeDeg) minKneeDeg = kneeAng
+                }
+                continue
+            }
             val p = smoothedPoses[i] ?: continue
             val shoulder = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
             val hip = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
@@ -143,13 +264,24 @@ object SquatAnalyzer {
             }
         }
 
-        val isProfile = cameraView == CameraView.PROFILE
+        // In 3D mode, torso lean & good-morning check are valid from ANY camera angle (not just profile!)
+        val torsoValid = cameraView == CameraView.PROFILE || has3DTorso
         val bottomTorsoLean = if (bottomLeans.isNotEmpty()) {
             bottomLeans.sorted()[bottomLeans.size / 2]
         } else 0f
         val earlyAscentEnd = min(seg.endIdx, seg.turnaroundIdx + max(2, (seg.endIdx - seg.turnaroundIdx) / 2))
         var maxEarlyAscentLean = bottomTorsoLean
         for (i in seg.turnaroundIdx..earlyAscentEnd) {
+            val p3 = smoothedPoses3d.getOrNull(i)
+            if (p3 != null) {
+                val sh3 = Geometry3DUtils.pickReliable(p3.leftShoulder, p3.rightShoulder)
+                val hip3 = Geometry3DUtils.pickReliable(p3.leftHip, p3.rightHip)
+                if (sh3 != null && hip3 != null) {
+                    val lean = Geometry3DUtils.angleFromVerticalUp3DDeg(hip3, sh3)
+                    if (lean > maxEarlyAscentLean) maxEarlyAscentLean = lean
+                }
+                continue
+            }
             val p = smoothedPoses[i] ?: continue
             val shoulder = p.shoulder(activeSide) ?: p.leftShoulder ?: p.rightShoulder
             val hip = p.hip(activeSide) ?: p.leftHip ?: p.rightHip
@@ -158,14 +290,14 @@ object SquatAnalyzer {
                 if (lean > maxEarlyAscentLean) maxEarlyAscentLean = lean
             }
         }
-        val hipRiseBeforeShoulders = isProfile &&
+        val hipRiseBeforeShoulders = torsoValid &&
             maxEarlyAscentLean >= 38f &&
             (maxEarlyAscentLean - bottomTorsoLean) >= 12f
 
         val kneeValue = if (minKneeDeg.isFinite()) minKneeDeg else null
         var verdict = Verdict.GOOD_LIFT
 
-        if (isProfile && maxTorsoLean > 52f) {
+        if (torsoValid && maxTorsoLean > 52f) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
             issues += texts.get("fb_squat_torso_lean", maxTorsoLean.toInt())
         }
@@ -239,13 +371,54 @@ object SquatAnalyzer {
             maxBackwardDriftCm = common.maxBackCm,
             totalHorizontalDriftCm = common.totalDriftCm,
             squatDepthDeg = depthValue,
-            maxTorsoLeanDeg = if (isProfile && maxTorsoLean > 0f) maxTorsoLean else null,
+            squatIpfSurfaceDepthCm = ipfSurfaceDepthCm,
+            maxTorsoLeanDeg = if (torsoValid && maxTorsoLean > 0f) maxTorsoLean else null,
             minKneeAngleDeg = kneeValue,
             hipRiseBeforeShoulders = hipRiseBeforeShoulders,
             verdict = verdict,
             issues = issues,
-            highlights = highlights
+            highlights = highlights,
+            used3DMetrics = used3D || has3DTorso,
+            occludedWarning = occluded3D || occludedBottomFrames > totalBottom3dFrames / 2
         )
+    }
+
+    private fun compute3DDepthDeg(pose3d: PoseLandmarks3D, activeSide: BodySide): Float? {
+        val lHip = pose3d.leftHip?.takeIf { it.isReliable() }
+        val lKnee = pose3d.leftKnee?.takeIf { it.isReliable() }
+        val rHip = pose3d.rightHip?.takeIf { it.isReliable() }
+        val rKnee = pose3d.rightKnee?.takeIf { it.isReliable() }
+        val leftD = if (lHip != null && lKnee != null) Geometry3DUtils.squatThighAngle3DDeg(lHip, lKnee) else null
+        val rightD = if (rHip != null && rKnee != null) Geometry3DUtils.squatThighAngle3DDeg(rHip, rKnee) else null
+        return when {
+            leftD != null && rightD != null && abs(leftD - rightD) <= 18f -> (leftD + rightD) * 0.5f
+            leftD != null && rightD != null -> {
+                val lUnc = max(lHip!!.uncMm, lKnee!!.uncMm)
+                val rUnc = max(rHip!!.uncMm, rKnee!!.uncMm)
+                if (lUnc <= rUnc) leftD else rightD
+            }
+            activeSide == BodySide.LEFT -> leftD ?: rightD
+            else -> rightD ?: leftD
+        }
+    }
+
+    private fun compute3DIpfSurfaceDepthCm(pose3d: PoseLandmarks3D, activeSide: BodySide): Float? {
+        val lC = pose3d.leftThighCrease?.takeIf { it.isReliable() }
+        val lP = pose3d.leftPatellaTop?.takeIf { it.isReliable() }
+        val rC = pose3d.rightThighCrease?.takeIf { it.isReliable() }
+        val rP = pose3d.rightPatellaTop?.takeIf { it.isReliable() }
+        val leftCm = if (lC != null && lP != null) Geometry3DUtils.ipfSurfaceDepthCm(lC, lP) else null
+        val rightCm = if (rC != null && rP != null) Geometry3DUtils.ipfSurfaceDepthCm(rC, rP) else null
+        return when {
+            leftCm != null && rightCm != null && abs(leftCm - rightCm) <= 12f -> (leftCm + rightCm) * 0.5f
+            leftCm != null && rightCm != null -> {
+                val lUnc = max(lC!!.uncMm, lP!!.uncMm)
+                val rUnc = max(rC!!.uncMm, rP!!.uncMm)
+                if (lUnc <= rUnc) leftCm else rightCm
+            }
+            activeSide == BodySide.LEFT -> leftCm ?: rightCm
+            else -> rightCm ?: leftCm
+        }
     }
 
     private fun computeSymmetricOrSideDepth(

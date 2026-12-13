@@ -15,6 +15,7 @@ import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.MovementPhase
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.PoseLandmarks3D
 import com.liftlens.app.domain.model.RawFrameData
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.SetAnalysisResult
@@ -68,16 +69,28 @@ object PowerliftingAnalyzer {
 
         // 1. Center-weighted subject lock: reject stray frames where single-pose jumped onto a spotter
         val subjectPoses = BiomechanicsCommon.filterSubjectOutliers(rawFrames.map { it.pose })
+        val rawSubjectPoses3d = List(n) { i ->
+            if (subjectPoses[i] != null) rawFrames[i].pose3d else null
+        }
+        val has3DPoses = rawSubjectPoses3d.any { it != null }
 
-        // 2. Baseline timestamp-bounded pose smoothing
+        // 2. Baseline timestamp-bounded pose smoothing (both 2D and native 3D when available)
         val baseSmoothedPoses = SignalSmoothing.smoothPoseSequenceByTime(
             poses = subjectPoses,
             timestampsUs = timestampsUs,
             radius = 2,
             maxGapUs = 220_000L
         )
+        val smoothedPoses3d = if (has3DPoses) {
+            SignalSmoothing.smoothPose3DSequenceByTime(
+                poses3d = rawSubjectPoses3d,
+                timestampsUs = timestampsUs,
+                radius = 2,
+                maxGapUs = 220_000L
+            )
+        } else emptyList()
 
-        // 3. Orientation & lift classification
+        // 3. Orientation & lift classification (uses 60°-margin native 3D torso orientation when available)
         val orientation = LiftClassifier.detectOrientation(baseSmoothedPoses, aspectRatio)
         val activeSide = orientation.activeSide
         val facingRight = orientation.facingRight
@@ -85,7 +98,7 @@ object PowerliftingAnalyzer {
         val isFrontOrOblique = cameraView != CameraView.PROFILE
 
         val detectedLift = if (config.selectedLift == LiftType.AUTO) {
-            LiftClassifier.classifyLift(baseSmoothedPoses, activeSide, aspectRatio)
+            LiftClassifier.classifyLift(baseSmoothedPoses, activeSide, aspectRatio, smoothedPoses3d)
         } else {
             config.selectedLift
         }
@@ -107,7 +120,10 @@ object PowerliftingAnalyzer {
             baseSmoothedPoses
         }
 
-        val cmPerNormY = BiomechanicsCommon.estimateCmPerNormY(effectiveSmoothedPoses, aspectRatio, config.lifterHeightCm)
+        // Prefer true camera-calibrated metric 3D bone scale when NLF-L 3D poses exist
+        val cmPerNormY = (if (has3DPoses) {
+            Geometry3DUtils.estimateCmPerNormYFrom3D(effectiveSmoothedPoses, smoothedPoses3d, aspectRatio)
+        } else null) ?: BiomechanicsCommon.estimateCmPerNormY(effectiveSmoothedPoses, aspectRatio, config.lifterHeightCm)
         val calibratedFemurNormY = (config.lifterHeightCm * 0.245f) / cmPerNormY
 
         // 4. Bar trajectory & validity-preserving velocity
@@ -115,14 +131,59 @@ object PowerliftingAnalyzer {
             BenchAnalyzer.estimateStableCenterX(effectiveSubjectPoses)
         } else null
 
+        // Dedicated barbell plate detector (RF-DETR) overrides occluded pose wrists on side views.
+        // Gate detections against the lifter's pose so stationary background rack plates and
+        // empty walk-in frames are ignored, and NEVER fall back to an unrelated pose coordinate
+        // during brief plate dropouts (which would create teleport spikes).
+        fun isPlateNearLifter(plate: Point2D, pose: PoseLandmarks, poseAnchor: Point2D?): Boolean {
+            if (detectedLift == LiftType.SQUAT) {
+                return poseAnchor != null && GeometryUtils.distanceNormY(plate, poseAnchor, aspectRatio) <= 0.18f
+            }
+            val pts = listOfNotNull(
+                pose.leftShoulder, pose.rightShoulder, pose.leftElbow, pose.rightElbow,
+                pose.leftWrist, pose.rightWrist, pose.leftHip, pose.rightHip,
+                pose.leftKnee, pose.rightKnee, pose.leftAnkle, pose.rightAnkle
+            )
+            if (pts.isEmpty()) return false
+            val minX = pts.minOf { it.x } - 0.18f
+            val maxX = pts.maxOf { it.x } + 0.18f
+            val minY = pts.minOf { it.y } - 0.25f
+            val maxY = pts.maxOf { it.y } + 0.15f
+            return plate.x in minX..maxX && plate.y in minY..maxY
+        }
+
+        val gatedPlatePoints = List(n) { i ->
+            val rawFrame = rawFrames[i]
+            val pose = effectiveSubjectPoses[i]
+            val plate = rawFrame.refinedBarPoint
+            if (pose != null && plate != null && rawFrame.barConfidence >= 0.45f) {
+                val poseAnchor = deriveBarAnchor(pose, detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
+                if (isPlateNearLifter(plate, pose, poseAnchor)) plate else null
+            } else null
+        }
+        val validPoseFrames = effectiveSubjectPoses.count { it != null }.coerceAtLeast(1)
+        val dedicatedPlateFrames = gatedPlatePoints.count { it != null }
+        // Only switch the bar source to dedicated plates when they cover a solid fraction of
+        // the active clip. For Squat, shoulders are rarely occluded by plates, so require >= 75%
+        // plate coverage (otherwise keep continuous shoulder tracking for all reps).
+        val minPlateCoverage = if (detectedLift == LiftType.SQUAT) 0.75f else 0.35f
+        val useDedicatedPlateDetector = dedicatedPlateFrames >= 10 &&
+            (dedicatedPlateFrames.toFloat() / validPoseFrames.toFloat()) >= minPlateCoverage
+
         val rawBarPoints = List(n) { i ->
-            val poseAnchor = deriveBarAnchor(effectiveSubjectPoses[i], detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
-            val refined = if (effectiveSubjectPoses[i] != null) rawFrames[i].refinedBarPoint else null
-            if (refined != null && poseAnchor != null && cameraView == CameraView.PROFILE) {
-                val dist = GeometryUtils.distanceNormY(refined, poseAnchor, aspectRatio)
-                if (dist <= 0.045f) refined else poseAnchor
+            if (useDedicatedPlateDetector) {
+                // Keep a single consistent coordinate source (plate center); short dropouts
+                // are cleanly interpolated by SignalSmoothing instead of teleporting to wrists.
+                gatedPlatePoints[i]
             } else {
-                poseAnchor ?: refined
+                val poseAnchor = deriveBarAnchor(effectiveSubjectPoses[i], detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
+                val refined = if (effectiveSubjectPoses[i] != null) rawFrames[i].refinedBarPoint else null
+                if (refined != null && poseAnchor != null && cameraView == CameraView.PROFILE) {
+                    val dist = GeometryUtils.distanceNormY(refined, poseAnchor, aspectRatio)
+                    if (dist <= 0.045f) refined else poseAnchor
+                } else {
+                    poseAnchor ?: refined
+                }
             }
         }
         val smoothedBarPoints = SignalSmoothing.smoothPointsByTime(
@@ -199,9 +260,9 @@ object PowerliftingAnalyzer {
 
             // Lift-specific rep segment validation
             val segmentOk = when (detectedLift) {
-                LiftType.DEADLIFT -> DeadliftAnalyzer.isValidRepSegment(seg, effectiveSmoothedPoses, activeSide, aspectRatio)
+                LiftType.DEADLIFT -> DeadliftAnalyzer.isValidRepSegment(seg, effectiveSmoothedPoses, activeSide, aspectRatio, smoothedPoses3d)
                 LiftType.BENCH -> BenchAnalyzer.isValidRepSegment(seg, effectiveSmoothedPoses, timestampsUs, activeSide)
-                LiftType.SQUAT, LiftType.AUTO -> true
+                LiftType.SQUAT, LiftType.AUTO -> SquatAnalyzer.isValidRepSegment(seg, effectiveSmoothedPoses, timestampsUs, activeSide, aspectRatio, smoothedPoses3d)
             }
             if (!segmentOk) continue
 
@@ -222,17 +283,21 @@ object PowerliftingAnalyzer {
                 LiftType.SQUAT, LiftType.AUTO -> SquatAnalyzer.evaluateRep(
                     numberedSeg, effectiveSubjectPoses, effectiveSmoothedPoses, timestampsUs,
                     activeSide, cameraView, aspectRatio, calibratedFemurNormY, common,
-                    config.strictIpfJudgeMode, texts
+                    config.strictIpfJudgeMode, texts,
+                    rawPoses3d = rawSubjectPoses3d,
+                    smoothedPoses3d = smoothedPoses3d
                 )
                 LiftType.BENCH -> BenchAnalyzer.evaluateRep(
                     numberedSeg, effectiveSmoothedPoses, smoothedBarPoints,
                     activeSide, cameraView, aspectRatio, cmPerNormY, common,
-                    config.strictIpfJudgeMode, texts
+                    config.strictIpfJudgeMode, texts,
+                    poses3d = smoothedPoses3d
                 )
                 LiftType.DEADLIFT -> DeadliftAnalyzer.evaluateRep(
                     numberedSeg, effectiveSmoothedPoses, velSeries,
                     activeSide, aspectRatio, cmPerNormY, common,
-                    config.strictIpfJudgeMode, texts
+                    config.strictIpfJudgeMode, texts,
+                    poses3d = smoothedPoses3d
                 )
             }
             repMetricsList += repMetrics
@@ -267,8 +332,9 @@ object PowerliftingAnalyzer {
 
         val analyzedFrames = List(n) { i ->
             val pose = effectiveSmoothedPoses[i]
+            val pose3d = smoothedPoses3d.getOrNull(i)
             val bar = smoothedBarPoints[i]
-            val angles = computeFrameAngles(pose, detectedLift, activeSide, cameraView, aspectRatio, calibratedFemurNormY)
+            val angles = computeFrameAngles(pose, pose3d, detectedLift, activeSide, cameraView, aspectRatio, calibratedFemurNormY)
             val driftCm = if (bar != null) {
                 GeometryUtils.signedForwardDriftNormY(bar.x, frameRefX[i], facingRight, aspectRatio) * cmPerNormY
             } else 0f
@@ -284,7 +350,10 @@ object PowerliftingAnalyzer {
                 secondaryAngleDeg = angles.secondaryAngleDeg,
                 kneeAngleDeg = angles.kneeAngleDeg,
                 barDriftCm = driftCm,
-                instantVerdict = frameInstantVerdicts[i]
+                instantVerdict = frameInstantVerdicts[i],
+                pose3d = pose3d,
+                ipfSurfaceDepthCm = angles.ipfSurfaceDepthCm,
+                is3D = pose3d != null
             )
         }
 
@@ -309,7 +378,8 @@ object PowerliftingAnalyzer {
             frames = analyzedFrames,
             reps = repMetricsList,
             overallVerdict = overallVerdict,
-            reportText = reportText
+            reportText = reportText,
+            used3DMetrics = has3DPoses
         )
     }
 
@@ -336,6 +406,7 @@ object PowerliftingAnalyzer {
 
     private fun computeFrameAngles(
         pose: PoseLandmarks?,
+        pose3d: PoseLandmarks3D?,
         liftType: LiftType,
         side: BodySide,
         cameraView: CameraView,
@@ -344,9 +415,9 @@ object PowerliftingAnalyzer {
     ): FrameAngles {
         if (pose == null) return FrameAngles(null, null, null)
         return when (liftType) {
-            LiftType.SQUAT, LiftType.AUTO -> SquatAnalyzer.computeFrameAngles(pose, side, cameraView, aspectRatio, calibratedFemurNormY)
-            LiftType.BENCH -> BenchAnalyzer.computeFrameAngles(pose, side, aspectRatio)
-            LiftType.DEADLIFT -> DeadliftAnalyzer.computeFrameAngles(pose, side, aspectRatio)
+            LiftType.SQUAT, LiftType.AUTO -> SquatAnalyzer.computeFrameAngles(pose, side, cameraView, aspectRatio, calibratedFemurNormY, pose3d)
+            LiftType.BENCH -> BenchAnalyzer.computeFrameAngles(pose, side, aspectRatio, pose3d)
+            LiftType.DEADLIFT -> DeadliftAnalyzer.computeFrameAngles(pose, side, aspectRatio, pose3d)
         }
     }
 

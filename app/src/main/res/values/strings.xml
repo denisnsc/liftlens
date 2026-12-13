@@ -90,6 +90,17 @@
     <string name="stage_encoding_pct">Encoding MP4 for Telegram (%1$d%%)…</string>
     <string name="stage_done">Done!</string>
     <string name="error_analysis_prefix">Video analysis error: %1$s</string>
+    <string name="error_models_not_ready">3D AI models are not downloaded yet. Please wait for the one-time download to complete.</string>
+
+    <!-- On-Start FP16 Model Pack Download -->
+    <string name="ui_waiting_for_models_button">Downloading 3D AI Models…</string>
+    <string name="ui_model_pack_title">3D Biomechanics Model Pack (FP16)</string>
+    <string name="ui_model_pack_checking">Checking local AI models…</string>
+    <string name="ui_model_pack_downloading">Downloading %1$s (%2$d/%3$d) • %4$s / %5$s MB</string>
+    <string name="ui_model_pack_offline_note">One-time download (~307 MB). 100% offline once saved.</string>
+    <string name="ui_model_pack_error">Download failed: %1$s</string>
+    <string name="ui_model_pack_retry">Retry Download</string>
+    <string name="ui_model_download_cancelled">Download paused. Tap Retry to resume.</string>
 
     <!-- Video HUD -->
     <string name="hud_rep_active">Rep %1$d/%2$d • %3$s</string>
@@ -117,6 +128,7 @@
     <string name="report_squat_depth_borderline">borderline parallel</string>
     <string name="report_squat_depth_above">above parallel</string>
     <string name="report_squat_depth_line">  • Depth: %1$s (%2$s)</string>
+    <string name="report_squat_ipf_surface_suffix"> | IPF surface: %1$s %2$s</string>
     <string name="report_squat_torso_line">  • Max torso lean: %1$d° | Knee: %2$s°</string>
     <string name="report_bench_pause_line">  • Chest pause: %1$s%2$s | Elbow lockout: %3$s°</string>
     <string name="report_bench_forearm_line">  • Forearm angle off vertical: %1$d°%2$s</string>

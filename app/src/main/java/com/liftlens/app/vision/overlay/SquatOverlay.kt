@@ -20,7 +20,7 @@ internal object SquatOverlay {
         frame: AnalyzedFrame,
         activeSide: BodySide
     ) {
-        styles.drawFullBodySkeleton(canvas, pose, activeSide)
+        styles.drawFullBodySkeleton(canvas, pose, activeSide, frame.pose3d)
 
         val hip = pose.hip(activeSide) ?: pose.leftHip ?: pose.rightHip
         val knee = pose.knee(activeSide) ?: pose.leftKnee ?: pose.rightKnee
@@ -38,6 +38,18 @@ internal object SquatOverlay {
             }
             canvas.drawLine(hip.x * styles.width, hip.y * styles.height, kx, ky, styles.boneCasingPaint)
             canvas.drawLine(hip.x * styles.width, hip.y * styles.height, kx, ky, styles.highlightSegmentPaint)
+        }
+
+        // Draw SMPL IPF surface depth markers (anterior hip/thigh crease & top of patella) when present
+        val crease = pose.thighCrease(activeSide) ?: pose.leftThighCrease ?: pose.rightThighCrease
+        val patella = pose.patellaTop(activeSide) ?: pose.leftPatellaTop ?: pose.rightPatellaTop
+        val creaseOk = frame.pose3d?.thighCrease(activeSide)?.isReliable() ?: (crease != null)
+        val patellaOk = frame.pose3d?.patellaTop(activeSide)?.isReliable() ?: (patella != null)
+        if (crease != null && creaseOk) {
+            styles.drawJointDot(canvas, crease, 6.2f * styles.scale, styles.ipfCreaseFillPaint)
+        }
+        if (patella != null && patellaOk) {
+            styles.drawJointDot(canvas, patella, 6.2f * styles.scale, styles.ipfPatellaFillPaint)
         }
     }
 
@@ -62,7 +74,10 @@ internal object SquatOverlay {
                 depth <= 2.5f -> Color.argb(230, 202, 138, 4)
                 else -> Color.argb(220, 30, 41, 59)
             }
-            styles.drawPill(canvas, midX, midY, BiomechanicsCommon.formatSignedDeg(depth), bg, styles.calloutTextPaint)
+            val label = frame.ipfSurfaceDepthCm?.let { ipfCm ->
+                "${BiomechanicsCommon.formatSignedDeg(depth)} (${BiomechanicsCommon.formatSignedCm(ipfCm)} cm)"
+            } ?: BiomechanicsCommon.formatSignedDeg(depth)
+            styles.drawPill(canvas, midX, midY, label, bg, styles.calloutTextPaint)
         }
 
         val kneeDeg = frame.kneeAngleDeg

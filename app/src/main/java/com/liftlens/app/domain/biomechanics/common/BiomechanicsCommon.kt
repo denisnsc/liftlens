@@ -17,7 +17,8 @@ import kotlin.math.min
 internal data class FrameAngles(
     val primaryAngleDeg: Float?,
     val secondaryAngleDeg: Float?,
-    val kneeAngleDeg: Float?
+    val kneeAngleDeg: Float?,
+    val ipfSurfaceDepthCm: Float? = null
 )
 
 internal data class RepCommonStats(
@@ -295,6 +296,11 @@ object BiomechanicsCommon {
     fun formatSignedDeg(deg: Float): String {
         val sign = if (deg > 0.05f) "+" else ""
         return "$sign${String.format(Locale.US, "%.1f", deg)}°"
+    }
+
+    fun formatSignedCm(cm: Float): String {
+        val sign = if (cm > 0.05f) "+" else ""
+        return "$sign${String.format(Locale.US, "%.1f", cm)}"
     }
 
     fun fmt1(v: Float): String = String.format(Locale.US, "%.1f", v)

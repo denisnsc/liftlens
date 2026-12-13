@@ -13,20 +13,20 @@ Share a **Squat**, **Bench Press**, or **Deadlift** video (single or multi-rep) 
 ## Features
 
 - **Multi-Language Support (`EN` / `DE` / `RU`)** — English by default, with an instant in-app switcher translating the UI, video HUD overlay, and Telegram technique breakdown.
-- **100% Offline On-Device ML** — bundled 33-point **ML Kit Pose Detection Accurate** (BlazePose) + local barbell sleeve contrast refiner. Zero internet required.
+- **Native 3D On-Device AI (Downloaded Once, 100% Offline Thereafter)** — slim APK (~38 MB) downloads a one-time FP16 ONNX model pack (~307 MB) on first launch: **NLF-L v0.3.2 (21-pt 3D pose + 4 SMPL IPF surface vertices)**, **YOLOX-tiny** locked-envelope lifter tracker, and **RF-DETR** barbell near-plate detector running locally via ONNX Runtime. Zero servers or API keys.
 - **Two-Way Telegram Workflow**
   - **Telegram → LiftLens**: tap **Share → LiftLens** on any video inside a Telegram chat.
   - **LiftLens → Telegram**: one-tap **Send to Telegram** shares the rendered H.264 MP4 (preserving original audio) together with the formatted technique breakdown (and copies the text to the clipboard as a backup).
 - **Multi-Rep Set Segmentation** — automatically detects `1..N` reps while trimming walkout, unrack, bracing, and walking off the platform.
-- **Auto Exercise & Camera Angle Detection** — automatically classifies **Squat**, **Bench Press**, or **Deadlift**, and adapts to profile vs. front camera views.
+- **Viewpoint-Invariant 3D Auto Exercise & Camera Angle Detection** — automatically classifies **Squat**, **Bench Press**, or **Deadlift** using 3D torso orientation (accurate even from foot-end or 3/4 angles) and adapts overlays to profile vs. front views.
 - **Hardware-Accelerated Video Overlay (OpenGL ES + MediaCodec)**
   - Phase-colored glowing **bar path** (eccentric = cyan, pause = yellow, concentric = orange, lockout = green) + ghost trails of previous reps + vertical plumb reference line.
-  - Pose skeleton with **Squat parallel line** and signed depth angle callouts (e.g. `-7.2°` below parallel).
-  - Live top & bottom telemetry HUD (rep counter, phase, estimated velocity in m/s, horizontal drift in cm, instant verdict).
-- **Offline IPF-Style Technique Analysis**
-  - **Squat**: perspective-invariant hip-to-parallel depth angle (`-7°` = below parallel), torso lean, knee angle, early hip rise (good-morning check), horizontal bar drift, tempo & velocity.
-  - **Bench Press**: chest pause duration (strict IPF vs. regular), elbow lockout angle, forearm verticality, J-curve travel.
-  - **Deadlift**: start back angle vs. floor, hip & knee lockout angles, early hip shoot-up, hitching/dip detection, bar drift off shins.
+  - Occlusion-aware 3D pose skeleton (dims/dashes joints hidden behind 20 kg plates) with **Squat parallel line**, IPF hip-crease & patella-top surface markers, and signed depth callouts (e.g. `-7.2° (-3.4 cm)`).
+  - Live top & bottom telemetry HUD (rep counter, phase, metric velocity in m/s, horizontal drift in cm, instant verdict).
+- **Native 3D IPF-Style Technique Analysis**
+  - **Squat**: true 3D hip-to-parallel thigh angle + literal cm **IPF surface depth** (anterior hip crease vs. top of patella), 3D torso lean, 3D knee angle, early hip rise (good-morning check), horizontal bar drift, tempo & velocity.
+  - **Bench Press**: dedicated barbell near-plate tracking through 20 kg plate wrist occlusion, chest pause duration (strict IPF vs. regular), viewpoint-invariant 3D elbow lockout with occlusion gating, forearm verticality, hip/foot stability, and J-curve travel.
+  - **Deadlift**: barbell plate tracking, 3D start back angle vs. floor, 3D hip & knee lockout angles, early hip shoot-up, hitching/dip detection, and bar drift off shins.
 
 ---
 
@@ -44,9 +44,9 @@ Share a **Squat**, **Bench Press**, or **Deadlift** video (single or multi-rep) 
 
 ```mermaid
 flowchart LR
-    A["Input Video (Telegram / Gallery)"] --> B["Pass 1: MediaCodec + OpenGL Pbuffer"]
-    B --> C["ML Kit Pose Accurate (33 pts) + BarRefiner"]
-    C --> D["Pure-Kotlin Biomechanics Engine"]
+    A["Input Video (Telegram / Gallery)"] --> B["Pass 1A: MediaCodec GL + YOLOX-tiny Envelope"]
+    B --> C["Pass 1B: NLF-L 3D (21 pts) + RF-DETR Plate Detector"]
+    C --> D["Pure-Kotlin 3D Biomechanics Engine"]
     D --> E["Pass 2: MediaCodec + OpenGL Compositor"]
     E --> F["H.264 MP4 + Original Audio + Report"]
     F --> G["One-Tap Share to Telegram / Gallery"]
@@ -54,17 +54,18 @@ flowchart LR
 
 ### Project Layout
 
-- `app/src/main/java/com/liftlens/app/domain/` — Pure Kotlin models, signal smoothing, perspective-invariant geometry, auto lift classifier, multi-rep segmenter, IPF rule engine, and report generator (100% JVM unit-testable).
-- `app/src/main/java/com/liftlens/app/vision/` — Hardware-accelerated OpenGL ES + MediaCodec two-pass decoder/encoder, offline ML Kit Pose extractor, local barbell refiner, and Canvas telemetry overlay renderer.
-- `app/src/main/java/com/liftlens/app/ui/` — Dark-themed Jetpack Compose UI with built-in Media3 ExoPlayer and interactive per-rep seeking.
+- `app/src/main/java/com/liftlens/app/domain/` — Pure Kotlin 2D/3D models, signal smoothing, metric 3D geometry (`Geometry3DUtils`), 3D auto lift classifier, multi-rep segmenter, IPF rule engine, and report generator (100% JVM unit-testable).
+- `app/src/main/java/com/liftlens/app/vision/` — On-start FP16 model downloader (`ModelManager`), pure-Kotlin NLF pinhole reconstruction (`NlfPinholeMath`), ONNX Runtime 3D pose & barbell plate extractors (`Nlf3dPoseExtractor`, `BarbellPlateDetector`), hardware OpenGL ES + MediaCodec transcoder, and occlusion-aware overlay renderer.
+- `app/src/main/java/com/liftlens/app/ui/` — Dark-themed Jetpack Compose UI with on-start model download card, Media3 ExoPlayer, and interactive per-rep seeking.
 - `app/src/main/java/com/liftlens/app/share/` — Telegram-first sharing via `FileProvider` + `MediaStore` Gallery export.
-- `app/src/test/` — Synthetic multi-rep tests + real anonymized gym/meet BlazePose validation traces.
+- `app/src/test/` — Synthetic 2D/3D multi-rep tests, pinhole math golden parity tests, localization parity tests, and real anonymized gym/meet validation traces.
+- `tools/` — FP16 ONNX model pack exporter (`export_nlf_onnx.py`) and local desktop preview tool (`preview_video.py`).
 
 ---
 
 ## Installation
 
-Download the latest **`LiftLens-arm64-v8a.apk`** (~51 MB, for modern Android 8.0+ devices) from the [Releases](https://github.com/denisnsc/liftlens/releases) page (or **Actions → Artifacts**) and install it on your Android device.
+Download the latest **`LiftLens-arm64-v8a.apk`** (~38 MB, for modern Android 8.0+ devices) from the [Releases](https://github.com/denisnsc/liftlens/releases) page (or **Actions → Artifacts**) and install it on your Android device. On first launch, LiftLens automatically downloads the ~307 MB FP16 ONNX model pack once for offline use.
 
 ### Build from Source
 
@@ -82,6 +83,7 @@ Output APKs are generated in `app/build/outputs/apk/debug/`.
 
 ---
 
-## License
+## License & Third-Party Models
 
-This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.
+- **LiftLens Source Code:** Licensed under the **MIT License** — see [LICENSE](LICENSE).
+- **Downloaded Model Weights & Third-Party Libraries:** Model weights are **not** bundled in this repository or APK and are downloaded separately at runtime under their respective upstream licenses. In particular, the pretrained **NLF-L v0.3.2** weights (and derived SMPL/SMPL-X canonical mappings) are restricted to **non-commercial research / personal use only**, while the **RF-DETR barbell plate detector** and **YOLOX-tiny** detector are **Apache-2.0**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full details and citations.
