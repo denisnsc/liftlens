@@ -105,8 +105,11 @@ object PowerliftingAnalyzer {
         val calibratedFemurNormY = (config.lifterHeightCm * 0.245f) / cmPerNormY
 
         // 4. Build bar trajectory with timestamp-bounded gap interpolation (no hold-last-value distortion)
+        val stableBenchCenterX = if (detectedLift == LiftType.BENCH && isFrontOrOblique) {
+            estimateStableBenchCenterX(subjectPoses)
+        } else null
         val rawBarPoints = List(n) { i ->
-            val poseAnchor = deriveBarAnchor(subjectPoses[i], detectedLift, activeSide, isFrontOrOblique)
+            val poseAnchor = deriveBarAnchor(subjectPoses[i], detectedLift, activeSide, isFrontOrOblique, stableBenchCenterX)
             val refined = if (subjectPoses[i] != null) rawFrames[i].refinedBarPoint else null
             if (refined != null && poseAnchor != null && cameraView == CameraView.PROFILE) {
                 val dist = GeometryUtils.distanceNormY(refined, poseAnchor, aspectRatio)
@@ -183,6 +186,14 @@ object PowerliftingAnalyzer {
         val repMetricsList = mutableListOf<RepMetrics>()
 
         for (seg in rawSegments) {
+            // Reject phantom reps dominated by missing bar tracking (>45% dropouts inside rep)
+            var validBarInRep = 0
+            val repLen = (seg.endIdx - seg.startIdx + 1).coerceAtLeast(1)
+            for (k in seg.startIdx..seg.endIdx) {
+                if (smoothedBarPoints[k] != null) validBarInRep++
+            }
+            if (validBarInRep.toFloat() / repLen.toFloat() < 0.55f) continue
+
             if (detectedLift == LiftType.DEADLIFT) {
                 val startPose = smoothedPoses[seg.startIdx]
                 val s = startPose?.shoulder(activeSide) ?: startPose?.leftShoulder ?: startPose?.rightShoulder
@@ -194,7 +205,7 @@ object PowerliftingAnalyzer {
             }
 
             // For Bench Press, reject sitting up / getting off the bench:
-            // Use robust 15th..85th percentile of shoulder Y (immune to 1-2 outlier frames)
+            // Shoulders stay pinned to the bench throughout a real rep (15th..85th percentile range < 0.085).
             if (detectedLift == LiftType.BENCH) {
                 val shYs = mutableListOf<Float>()
                 for (k in seg.startIdx..seg.endIdx) {
@@ -211,10 +222,7 @@ object PowerliftingAnalyzer {
                     val hi = shYs[(shYs.size * 0.85f).toInt().coerceIn(0, shYs.lastIndex)]
                     hi - lo
                 } else 0f
-                val barStartY = smoothedBarPoints[seg.startIdx]?.y ?: 0f
-                val barTurnY = smoothedBarPoints[seg.turnaroundIdx]?.y ?: 0f
-                val barRomY = abs(barTurnY - barStartY)
-                if (shRange > max(0.075f, barRomY * 0.70f)) continue
+                if (shRange > 0.085f) continue
             }
 
             val assignedNumber = repMetricsList.size + 1
@@ -531,21 +539,44 @@ object PowerliftingAnalyzer {
         }
     }
 
+    private fun estimateStableBenchCenterX(poses: List<PoseLandmarks?>): Float? {
+        val wristMidXs = mutableListOf<Float>()
+        val torsoXs = mutableListOf<Float>()
+        for (p in poses) {
+            if (p == null) continue
+            val lw = p.leftWrist
+            val rw = p.rightWrist
+            val shY = listOfNotNull(p.leftShoulder?.y, p.rightShoulder?.y).minOrNull()
+            val lwOk = lw != null && (shY == null || lw.y <= shY - 0.01f)
+            val rwOk = rw != null && (shY == null || rw.y <= shY - 0.01f)
+            if (lwOk && rwOk && abs(lw!!.x - rw!!.x) >= 0.10f) {
+                wristMidXs += (lw.x + rw.x) * 0.5f
+            }
+            torsoCentroid(p)?.let { torsoXs += it.x }
+        }
+        val source = if (wristMidXs.size >= 3) wristMidXs else torsoXs
+        if (source.isEmpty()) return null
+        source.sort()
+        return source[source.size / 2]
+    }
+
     fun deriveBarAnchor(
         pose: PoseLandmarks?,
         liftType: LiftType,
         side: BodySide,
-        isFrontOrOblique: Boolean = false
+        isFrontOrOblique: Boolean = false,
+        stableBenchCenterX: Float? = null
     ): Point2D? {
         if (pose == null) return null
 
-        // Helper for Bench Press: reject stray wrist detections that glitched below the shoulders/chest
-        fun validBenchWrist(w: Point2D?): Point2D? {
+        // Helper for Bench Press: reject stray wrist detections that glitched below the shoulders/elbows
+        fun validBenchWrist(w: Point2D?, elbow: Point2D?): Point2D? {
             if (w == null) return null
             val shY = listOfNotNull(pose.leftShoulder?.y, pose.rightShoulder?.y).minOrNull()
-            // In bench press (foot-of-bench / front view), the bar on the chest stays above shoulder-blade Y
-            val maxAllowedY = if (isFrontOrOblique && shY != null) shY - 0.01f else shY?.plus(0.05f)
+            // In bench press (foot-of-bench / front view), the bar stays above shoulder-blade Y and above the elbow
+            val maxAllowedY = if (isFrontOrOblique && shY != null) shY - 0.015f else shY?.plus(0.05f)
             if (maxAllowedY != null && w.y > maxAllowedY) return null
+            if (elbow != null && w.y > elbow.y + 0.025f) return null
             return w
         }
 
@@ -564,23 +595,28 @@ object PowerliftingAnalyzer {
                     }
                 }
                 LiftType.BENCH -> {
-                    val lw = validBenchWrist(pose.leftWrist)
-                    val rw = validBenchWrist(pose.rightWrist)
+                    val lw = validBenchWrist(pose.leftWrist, pose.leftElbow)
+                    val rw = validBenchWrist(pose.rightWrist, pose.rightElbow)
                     val ls = pose.leftShoulder
                     val rs = pose.rightShoulder
                     val centerX = when {
-                        ls != null && rs != null -> (ls.x + rs.x) * 0.5f
-                        else -> (ls ?: rs)?.x
+                        ls != null && rs != null && abs(ls.x - rs.x) >= 0.08f -> (ls.x + rs.x) * 0.5f
+                        else -> null
                     }
+                    val anchorX = stableBenchCenterX ?: centerX
                     when {
-                        lw != null && rw != null -> {
+                        lw != null && rw != null && abs(lw.x - rw.x) >= 0.10f -> {
                             // A horizontal barbell keeps both wrists at similar Y; if one wrist glitched low, trust the higher wrist!
                             val barY = if (abs(lw.y - rw.y) > 0.06f) min(lw.y, rw.y) else (lw.y + rw.y) * 0.5f
-                            val barX = if (abs(lw.y - rw.y) > 0.06f) (centerX ?: ((lw.x + rw.x) * 0.5f)) else (lw.x + rw.x) * 0.5f
+                            val barX = if (abs(lw.y - rw.y) > 0.06f) (anchorX ?: ((lw.x + rw.x) * 0.5f)) else (lw.x + rw.x) * 0.5f
                             Point2D(barX, barY, min(lw.confidence, rw.confidence))
                         }
-                        lw != null -> Point2D(centerX ?: lw.x, lw.y, lw.confidence * 0.85f)
-                        rw != null -> Point2D(centerX ?: rw.x, rw.y, rw.confidence * 0.85f)
+                        lw != null && rw != null -> {
+                            // Both wrists collapsed horizontally -> keep stable horizontal center, use higher wrist Y
+                            Point2D(anchorX ?: ((lw.x + rw.x) * 0.5f), min(lw.y, rw.y), min(lw.confidence, rw.confidence) * 0.85f)
+                        }
+                        lw != null -> Point2D(anchorX ?: lw.x, lw.y, lw.confidence * 0.85f)
+                        rw != null -> Point2D(anchorX ?: rw.x, rw.y, rw.confidence * 0.85f)
                         else -> null
                     }
                 }
@@ -608,7 +644,7 @@ object PowerliftingAnalyzer {
         }
 
         val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
-        val wrist = if (liftType == LiftType.BENCH) validBenchWrist(pose.wrist(side)) else pose.wrist(side)
+        val wrist = if (liftType == LiftType.BENCH) validBenchWrist(pose.wrist(side), pose.elbow(side)) else pose.wrist(side)
 
         return when (liftType) {
             LiftType.SQUAT, LiftType.AUTO -> {
@@ -623,7 +659,7 @@ object PowerliftingAnalyzer {
                 }
             }
             LiftType.BENCH -> {
-                wrist ?: validBenchWrist(pose.leftWrist) ?: validBenchWrist(pose.rightWrist)
+                wrist ?: validBenchWrist(pose.leftWrist, pose.leftElbow) ?: validBenchWrist(pose.rightWrist, pose.rightElbow)
             }
             LiftType.DEADLIFT -> {
                 wrist ?: pose.leftWrist ?: pose.rightWrist
@@ -1231,14 +1267,16 @@ object PowerliftingAnalyzer {
             }
         }
 
-        if (lockoutElbowDeg in 60f..158f) {
+        // In front/foot-end view, locked-out arms foreshorten in 2D (~135-155 deg), so only fail clearly bent elbows
+        val lockoutFailMaxDeg = if (isProfile) 158f else 128f
+        if (lockoutElbowDeg in 60f..lockoutFailMaxDeg) {
             verdict = Verdict.NO_LIFT
             issues += when (lang) {
                 AppLanguage.EN -> "Incomplete elbow lockout at top (${lockoutElbowDeg.toInt()}°)"
                 AppLanguage.DE -> "Kein voller Ellbogen-Lockout oben (${lockoutElbowDeg.toInt()}°)"
                 AppLanguage.RU -> "Нет полного локаута локтей вверху (${lockoutElbowDeg.toInt()}°)"
             }
-        } else if (lockoutElbowDeg >= 165f) {
+        } else if (lockoutElbowDeg >= if (isProfile) 165f else 140f) {
             highlights += when (lang) {
                 AppLanguage.EN -> "Solid elbow lockout (${lockoutElbowDeg.toInt()}°)"
                 AppLanguage.DE -> "Sicherer Lockout (${lockoutElbowDeg.toInt()}°)"

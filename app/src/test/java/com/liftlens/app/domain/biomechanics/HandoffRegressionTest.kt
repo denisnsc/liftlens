@@ -418,6 +418,53 @@ class HandoffRegressionTest {
         assertTrue("Real rep should have chest pause >= 0.45s, got ${res.reps[0].benchPauseSec}", (res.reps[0].benchPauseSec ?: 0f) >= 0.45f)
     }
 
+    /**
+     * Regression for front-view bench press where one wrist intermittently drops out while
+     * shoulders collapse horizontally: bar X must stay anchored on the stable bench center
+     * instead of snapping sideways onto the remaining wrist and inflating horizontal drift.
+     */
+    @Test
+    fun benchSingleWristDropoutDoesNotTeleportBarHorizontally() {
+        val dtUs = 50_000L // 20 fps
+        val frames = mutableListOf<RawFrameData>()
+        var idx = 0
+
+        fun addBench(depthFrac: Float, dropLeftWrist: Boolean = false) {
+            val barY = 0.46f + 0.11f * depthFrac
+            val elY = 0.56f + 0.06f * depthFrac
+            frames += RawFrameData(
+                timestampUs = idx++ * dtUs,
+                pose = PoseLandmarks(
+                    // Simulate collapsed shoulders during single-wrist dropout
+                    leftShoulder = Point2D(if (dropLeftWrist) 0.39f else 0.62f, 0.65f, 0.95f),
+                    rightShoulder = Point2D(0.41f, 0.65f, 0.95f),
+                    leftElbow = if (dropLeftWrist) null else Point2D(0.71f, elY, 0.9f),
+                    rightElbow = Point2D(0.40f, elY, 0.9f),
+                    leftWrist = if (dropLeftWrist) null else Point2D(0.73f, barY, 0.95f),
+                    rightWrist = Point2D(0.39f, barY, 0.95f),
+                    leftHip = Point2D(0.60f, 0.72f, 0.9f),
+                    rightHip = Point2D(0.44f, 0.72f, 0.9f),
+                    leftKnee = Point2D(0.64f, 0.80f, 0.9f),
+                    rightKnee = Point2D(0.38f, 0.80f, 0.9f)
+                )
+            )
+        }
+
+        repeat(15) { addBench(0f, dropLeftWrist = false) }
+        for (k in 1..20) addBench(k / 20f, dropLeftWrist = k in 8..16)
+        repeat(12) { addBench(1f, dropLeftWrist = true) }
+        for (k in 1..22) addBench(1f - k / 22f, dropLeftWrist = k in 1..10)
+        repeat(15) { addBench(0f, dropLeftWrist = false) }
+
+        val res = PowerliftingAnalyzer.analyze(
+            frames, 720, 1280,
+            AnalysisConfig(selectedLift = LiftType.BENCH, strictIpfJudgeMode = true)
+        )
+        assertEquals("Should detect exactly 1 bench rep", 1, res.reps.size)
+        val driftCm = res.reps[0].totalHorizontalDriftCm
+        assertTrue("Single-wrist dropout must not cause horizontal bar teleport; got drift=${driftCm} cm", driftCm < 6.0f)
+    }
+
     private fun buildLinearAscentSquat(fps: Int, stallFrames: Int): List<RawFrameData> {
         val dtUs = 1_000_000L / fps
         val frames = mutableListOf<RawFrameData>()

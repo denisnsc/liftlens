@@ -13,6 +13,7 @@ import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AnalyzedFrame
 import com.liftlens.app.domain.model.AppStrings
 import com.liftlens.app.domain.model.BodySide
+import com.liftlens.app.domain.model.CameraView
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.MovementPhase
 import com.liftlens.app.domain.model.Point2D
@@ -69,6 +70,18 @@ class OverlayRenderer(
     private val jointFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(34, 211, 238)
         style = Paint.Style.FILL
+    }
+
+    private val elbowJointFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(250, 204, 21)
+        style = Paint.Style.FILL
+    }
+
+    private val barSpanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(195, 224, 242, 254)
+        strokeWidth = 4.5f * scale
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
     }
 
     private val jointStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -291,6 +304,13 @@ class OverlayRenderer(
     }
 
     private fun drawSkeleton(canvas: Canvas, pose: PoseLandmarks, frame: AnalyzedFrame) {
+        // Bench Press: do NOT draw lower-body/torso skeleton (distracting & noisy on supine bench).
+        // Highlight only clean arms, elbows, wrists, and barbell line.
+        if (result.detectedLift == LiftType.BENCH) {
+            drawBenchArms(canvas, pose, frame)
+            return
+        }
+
         val active = result.activeSide
         val far = if (active == BodySide.LEFT) BodySide.RIGHT else BodySide.LEFT
 
@@ -307,8 +327,6 @@ class OverlayRenderer(
         val hip = pose.hip(active) ?: pose.leftHip ?: pose.rightHip
         val knee = pose.knee(active) ?: pose.leftKnee ?: pose.rightKnee
         val shoulder = pose.shoulder(active) ?: pose.leftShoulder ?: pose.rightShoulder
-        val elbow = pose.elbow(active) ?: pose.leftElbow ?: pose.rightElbow
-        val wrist = pose.wrist(active) ?: pose.leftWrist ?: pose.rightWrist
 
         when (result.detectedLift) {
             LiftType.SQUAT, LiftType.AUTO -> {
@@ -329,16 +347,6 @@ class OverlayRenderer(
                     canvas.drawLine(hip.x * width, hip.y * height, knee.x * width, knee.y * height, highlightSegmentPaint)
                 }
             }
-            LiftType.BENCH -> {
-                if (elbow != null && wrist != null) {
-                    val ex = elbow.x * width
-                    val ey = elbow.y * height
-                    canvas.drawLine(ex, ey - height * 0.18f, ex, ey + height * 0.04f, parallelLinePaint)
-                    highlightSegmentPaint.color = Color.rgb(34, 211, 238)
-                    canvas.drawLine(ex, ey, wrist.x * width, wrist.y * height, boneCasingPaint)
-                    canvas.drawLine(ex, ey, wrist.x * width, wrist.y * height, highlightSegmentPaint)
-                }
-            }
             LiftType.DEADLIFT -> {
                 if (hip != null && shoulder != null) {
                     highlightSegmentPaint.color = Color.rgb(249, 115, 22)
@@ -346,7 +354,70 @@ class OverlayRenderer(
                     canvas.drawLine(hip.x * width, hip.y * height, shoulder.x * width, shoulder.y * height, highlightSegmentPaint)
                 }
             }
+            LiftType.BENCH -> Unit
         }
+    }
+
+    private fun drawBenchArms(canvas: Canvas, pose: PoseLandmarks, frame: AnalyzedFrame) {
+        val barY = frame.barPoint?.y
+        fun isValidForearm(e: Point2D?, w: Point2D?): Boolean {
+            if (e == null || w == null) return false
+            if (w.y > e.y + 0.025f) return false
+            if (barY != null && abs(w.y - barY) > 0.08f) return false
+            return kotlin.math.hypot(w.x - e.x, w.y - e.y) <= 0.32f
+        }
+
+        if (result.cameraView == CameraView.PROFILE) {
+            val active = result.activeSide
+            val shoulder = pose.shoulder(active) ?: pose.leftShoulder ?: pose.rightShoulder
+            val elbow = pose.elbow(active) ?: pose.leftElbow ?: pose.rightElbow
+            val wrist = pose.wrist(active) ?: pose.leftWrist ?: pose.rightWrist
+
+            drawBone(canvas, shoulder, elbow, bonePaintActive, withCasing = true)
+            if (isValidForearm(elbow, wrist)) {
+                val ex = elbow!!.x * width
+                val ey = elbow.y * height
+                canvas.drawLine(ex, ey - height * 0.18f, ex, ey + height * 0.04f, parallelLinePaint)
+                highlightSegmentPaint.color = Color.rgb(34, 211, 238)
+                canvas.drawLine(ex, ey, wrist!!.x * width, wrist.y * height, boneCasingPaint)
+                canvas.drawLine(ex, ey, wrist.x * width, wrist.y * height, highlightSegmentPaint)
+            }
+            if (shoulder != null) drawJointDot(canvas, shoulder, 8.0f * scale, jointFillPaint)
+            if (elbow != null) drawJointDot(canvas, elbow, 10.0f * scale, elbowJointFillPaint)
+            if (wrist != null) drawJointDot(canvas, wrist, 8.5f * scale, jointFillPaint)
+            return
+        }
+
+        // Front / 3/4 view: highlight ONLY clean forearms, elbows, wrists & barbell span (never draw into shorts/legs)
+        val lw = pose.leftWrist
+        val rw = pose.rightWrist
+        val le = pose.leftElbow
+        val re = pose.rightElbow
+
+        val leftOk = isValidForearm(le, lw)
+        val rightOk = isValidForearm(re, rw)
+
+        // Crisp barbell span connecting both wrists when both are cleanly visible
+        if (leftOk && rightOk && abs(lw!!.y - rw!!.y) <= 0.07f && abs(lw.x - rw.x) >= 0.10f) {
+            canvas.drawLine(lw.x * width, lw.y * height, rw.x * width, rw.y * height, boneCasingPaint)
+            canvas.drawLine(lw.x * width, lw.y * height, rw.x * width, rw.y * height, barSpanPaint)
+        }
+
+        for ((el, wr) in listOf(le to lw, re to rw)) {
+            if (!isValidForearm(el, wr)) continue
+            highlightSegmentPaint.color = Color.rgb(34, 211, 238)
+            canvas.drawLine(el!!.x * width, el.y * height, wr!!.x * width, wr.y * height, boneCasingPaint)
+            canvas.drawLine(el.x * width, el.y * height, wr.x * width, wr.y * height, highlightSegmentPaint)
+            drawJointDot(canvas, el, 10.5f * scale, elbowJointFillPaint)
+            drawJointDot(canvas, wr, 8.5f * scale, jointFillPaint)
+        }
+    }
+
+    private fun drawJointDot(canvas: Canvas, pt: Point2D, radius: Float, fillPaint: Paint) {
+        val jx = pt.x * width
+        val jy = pt.y * height
+        canvas.drawCircle(jx, jy, radius, fillPaint)
+        canvas.drawCircle(jx, jy, radius, jointStrokePaint)
     }
 
     private fun drawBone(canvas: Canvas, a: Point2D?, b: Point2D?, paint: Paint, withCasing: Boolean) {
@@ -441,17 +512,38 @@ class OverlayRenderer(
                 }
             }
             LiftType.BENCH -> {
-                val elbowDeg = frame.primaryAngleDeg
-                if (elbowDeg != null && shoulder != null && elbow != null && wrist != null) {
-                    drawJointArc(canvas, shoulder, elbow, wrist, 32f * scale)
-                    drawPill(
-                        canvas,
-                        elbow.x * width,
-                        elbow.y * height + 36f * scale,
-                        "${elbowDeg.toInt()}°",
-                        Color.argb(225, 14, 116, 144),
-                        calloutTextPaint
-                    )
+                if (result.cameraView == CameraView.PROFILE) {
+                    val elbowDeg = frame.primaryAngleDeg
+                    if (elbowDeg != null && shoulder != null && elbow != null && wrist != null) {
+                        drawJointArc(canvas, shoulder, elbow, wrist, 32f * scale)
+                        drawPill(
+                            canvas,
+                            elbow.x * width,
+                            elbow.y * height + 36f * scale,
+                            "${elbowDeg.toInt()}°",
+                            Color.argb(225, 14, 116, 144),
+                            calloutTextPaint
+                        )
+                    }
+                } else {
+                    // Front / 3/4 bench: show clean forearm tilt angle next to each visible elbow
+                    val aspectRatio = width.toFloat() / height.toFloat().coerceAtLeast(1f)
+                    val pairs = listOf(pose.leftElbow to pose.leftWrist, pose.rightElbow to pose.rightWrist)
+                    for ((el, wr) in pairs) {
+                        if (el == null || wr == null || wr.y > el.y + 0.06f) continue
+                        val tilt = com.liftlens.app.domain.biomechanics.GeometryUtils.angleFromVerticalUpDeg(el, wr, aspectRatio)
+                        if (tilt <= 60f) {
+                            val offsetX = if (el.x < 0.5f) -36f * scale else 36f * scale
+                            drawPill(
+                                canvas,
+                                el.x * width + offsetX,
+                                el.y * height + 6f * scale,
+                                "${tilt.toInt()}°",
+                                Color.argb(215, 14, 116, 144),
+                                smallPillTextPaint
+                            )
+                        }
+                    }
                 }
             }
             LiftType.DEADLIFT -> {

@@ -141,6 +141,7 @@ object PoseFrameExtractor {
             var lockedMaxX = 0.75f
             var lockedMaxY = 0.90f
             var lockedFrameCount = 0
+            var spotterX: Float? = null
 
             while (!outputDone) {
                 coroutineContext.ensureActive()
@@ -206,26 +207,39 @@ object PoseFrameExtractor {
                                     frameBitmap.recycle()
                                 }
 
-                                // Spotter-guard: if single-pose jumped > 0.18 horizontally away from the locked
-                                // primary lifter, crop tightly to the lifter's bbox (explicitly excluding the spotter's edge).
+                                // Spotter-guard + Bench upper-body arm refinement:
+                                // 1) If single-pose jumped > 0.18 horizontally away from the locked lifter (spotter), OR
+                                // 2) In Bench Press, if arm landmarks are incomplete/collapsed (legs/shorts distracted BlazePose),
+                                // crop tightly to the lifter (upper body for Bench) and re-run SINGLE_IMAGE_MODE.
                                 val detCenterX = torsoCenterX(landmarks)
                                 val anchorX = lockedSubjectX
-                                if (anchorX != null && lockedFrameCount >= 4 &&
+                                val jumpedToSpotter = anchorX != null && lockedFrameCount >= 4 &&
                                     (detCenterX == null || abs(detCenterX - anchorX) > 0.18f)
-                                ) {
-                                    val padX = max(0.08f, (lockedMaxX - lockedMinX) * 0.18f)
-                                    val padY = max(0.10f, (lockedMaxY - lockedMinY) * 0.25f)
+                                if (jumpedToSpotter && detCenterX != null && anchorX != null && abs(detCenterX - anchorX) > 0.18f) {
+                                    spotterX = detCenterX
+                                }
+                                val benchNeedsArms = selectedLift == LiftType.BENCH &&
+                                    anchorX != null && lockedFrameCount >= 3 &&
+                                    !hasCompleteBenchArms(landmarks)
+
+                                if (jumpedToSpotter || benchNeedsArms) {
+                                    val padX = max(0.08f, (lockedMaxX - lockedMinX) * 0.22f)
+                                    val padY = max(0.10f, (lockedMaxY - lockedMinY) * 0.22f)
                                     var rx0 = ((lockedMinX - padX) * analysisW).toInt().coerceIn(0, analysisW - 1)
                                     var rx1 = ((lockedMaxX + padX) * analysisW).toInt().coerceIn(rx0 + 1, analysisW)
                                     val ry0 = ((lockedMinY - padY) * analysisH).toInt().coerceIn(0, analysisH - 1)
-                                    val ry1 = ((lockedMaxY + padY) * analysisH).toInt().coerceIn(ry0 + 1, analysisH)
+                                    // For Bench Press, cut off lower legs below hips so BlazePose centers cleanly on arms + chest
+                                    val benchMaxY = (lockedMinY + (lockedMaxY - lockedMinY) * 0.68f).coerceIn(lockedMinY + 0.28f, 0.92f)
+                                    val targetMaxY = if (selectedLift == LiftType.BENCH) benchMaxY else (lockedMaxY + padY)
+                                    val ry1 = (targetMaxY * analysisH).toInt().coerceIn(ry0 + 1, analysisH)
 
-                                    if (detCenterX != null && detCenterX < anchorX - 0.18f) {
+                                    val spX = if (jumpedToSpotter && detCenterX != null) detCenterX else spotterX
+                                    if (spX != null && anchorX != null && spX < anchorX - 0.18f) {
                                         // Spotter is on the LEFT -> push crop left edge past spotter
-                                        rx0 = max(rx0, ((detCenterX + 0.12f) * analysisW).toInt().coerceAtMost(rx1 - 100))
-                                    } else if (detCenterX != null && detCenterX > anchorX + 0.18f) {
+                                        rx0 = max(rx0, ((spX + 0.18f) * analysisW).toInt().coerceAtMost(rx1 - 100))
+                                    } else if (spX != null && anchorX != null && spX > anchorX + 0.18f) {
                                         // Spotter is on the RIGHT -> pull crop right edge before spotter
-                                        rx1 = min(rx1, ((detCenterX - 0.12f) * analysisW).toInt().coerceAtLeast(rx0 + 100))
+                                        rx1 = min(rx1, ((spX - 0.18f) * analysisW).toInt().coerceAtLeast(rx0 + 100))
                                     }
 
                                     val rw = rx1 - rx0
@@ -244,8 +258,10 @@ object PoseFrameExtractor {
                                             crop.recycle()
                                         }
                                         val roiCx = torsoCenterX(roiLandmarks)
-                                        if (roiCx != null && abs(roiCx - anchorX) <= 0.18f) {
-                                            landmarks = roiLandmarks
+                                        if (roiCx != null && anchorX != null && abs(roiCx - anchorX) <= 0.18f) {
+                                            if (jumpedToSpotter || benchArmScore(roiLandmarks) > benchArmScore(landmarks)) {
+                                                landmarks = roiLandmarks
+                                            }
                                         }
                                     }
                                 }
@@ -263,12 +279,13 @@ object PoseFrameExtractor {
                                             lockedMaxY = bbox[3]
                                             lockedFrameCount = 1
                                         }
-                                    } else if (abs(finalCx - lockedSubjectX!!) <= 0.18f) {
+                                    } else if (abs(finalCx - lockedSubjectX!!) <= 0.18f && !(selectedLift == LiftType.BENCH && jumpedToSpotter)) {
                                         lockedSubjectX = lockedSubjectX!! * 0.90f + finalCx * 0.10f
                                         lockedMinX = lockedMinX * 0.90f + bbox[0] * 0.10f
                                         lockedMinY = lockedMinY * 0.90f + bbox[1] * 0.10f
                                         lockedMaxX = lockedMaxX * 0.90f + bbox[2] * 0.10f
-                                        lockedMaxY = lockedMaxY * 0.90f + bbox[3] * 0.10f
+                                        val nextMaxY = if (selectedLift == LiftType.BENCH && bbox[3] < lockedMaxY - 0.08f) lockedMaxY else bbox[3]
+                                        lockedMaxY = lockedMaxY * 0.90f + nextMaxY * 0.10f
                                         lockedFrameCount++
                                     }
                                 }
@@ -319,6 +336,30 @@ object PoseFrameExtractor {
             runCatching { poseDetector.close() }
             runCatching { roiFallbackDetector.close() }
         }
+    }
+
+    private fun hasCompleteBenchArms(pose: PoseLandmarks?): Boolean {
+        if (pose == null) return false
+        val elL = pose.leftElbow ?: return false
+        val elR = pose.rightElbow ?: return false
+        val wrL = pose.leftWrist ?: return false
+        val wrR = pose.rightWrist ?: return false
+        val shY = listOfNotNull(pose.leftShoulder?.y, pose.rightShoulder?.y).minOrNull() ?: 1f
+        return wrL.y < shY && wrR.y < shY && abs(wrL.x - wrR.x) >= 0.10f && abs(elL.x - elR.x) >= 0.10f
+    }
+
+    private fun benchArmScore(pose: PoseLandmarks?): Int {
+        if (pose == null) return 0
+        var score = 0
+        val shY = listOfNotNull(pose.leftShoulder?.y, pose.rightShoulder?.y).minOrNull() ?: 1f
+        if (pose.leftElbow != null) score += 2
+        if (pose.rightElbow != null) score += 2
+        if (pose.leftWrist != null && pose.leftWrist.y < shY) score += 3
+        if (pose.rightWrist != null && pose.rightWrist.y < shY) score += 3
+        if (pose.leftWrist != null && pose.rightWrist != null && abs(pose.leftWrist.x - pose.rightWrist.x) >= 0.10f) {
+            score += 4
+        }
+        return score
     }
 
     private fun torsoCenterX(pose: PoseLandmarks?): Float? {
