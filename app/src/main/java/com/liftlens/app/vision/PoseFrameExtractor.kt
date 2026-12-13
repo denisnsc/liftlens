@@ -1,0 +1,288 @@
+package com.liftlens.app.vision
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.opengl.GLES20
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.pose.Pose
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseLandmark
+import com.google.mlkit.vision.pose.accurate.AccuratePoseDetectorOptions
+import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
+import com.liftlens.app.domain.model.BodySide
+import com.liftlens.app.domain.model.LiftType
+import com.liftlens.app.domain.model.Point2D
+import com.liftlens.app.domain.model.PoseLandmarks
+import com.liftlens.app.domain.model.RawFrameData
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.tasks.await
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+data class VideoMetadata(
+    val rawWidth: Int,
+    val rawHeight: Int,
+    val rotationDegrees: Int,
+    val uprightWidth: Int,
+    val uprightHeight: Int,
+    val durationUs: Long,
+    val frameRate: Float
+)
+
+/**
+ * Pass 1: Hardware-decodes video frames into compact upright Bitmaps via OpenGL Pbuffer
+ * and runs bundled offline ML Kit Accurate Pose Detection + local barbell center refinement.
+ */
+object PoseFrameExtractor {
+
+    private const val MAX_ANALYSIS_DIM = 480
+    private const val MIN_ANALYSIS_INTERVAL_US = 45_000L // ~22 fps max analysis rate (fast & smooth)
+    private const val MIN_LANDMARK_CONFIDENCE = 0.18f
+
+    fun readMetadata(context: Context, uri: Uri): VideoMetadata {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
+            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toFloatOrNull() ?: 30f
+
+            val isRotated = (rot % 180) != 0
+            val uprightW = if (isRotated) rawH else rawW
+            val uprightH = if (isRotated) rawW else rawH
+
+            return VideoMetadata(
+                rawWidth = rawW,
+                rawHeight = rawH,
+                rotationDegrees = ((rot % 360) + 360) % 360,
+                uprightWidth = uprightW.coerceAtLeast(16),
+                uprightHeight = uprightH.coerceAtLeast(16),
+                durationUs = durMs * 1000L,
+                frameRate = fps.coerceIn(15f, 60f)
+            )
+        } finally {
+            retriever.release()
+        }
+    }
+
+    suspend fun extractPoses(
+        context: Context,
+        uri: Uri,
+        metadata: VideoMetadata,
+        selectedLift: LiftType,
+        onProgress: (Float) -> Unit
+    ): List<RawFrameData> {
+        val scale = min(1f, MAX_ANALYSIS_DIM.toFloat() / max(metadata.uprightWidth, metadata.uprightHeight).toFloat())
+        val analysisW = ((metadata.uprightWidth * scale).toInt() / 4 * 4).coerceAtLeast(128)
+        val analysisH = ((metadata.uprightHeight * scale).toInt() / 4 * 4).coerceAtLeast(128)
+
+        val poseOptions = AccuratePoseDetectorOptions.Builder()
+            .setDetectorMode(AccuratePoseDetectorOptions.STREAM_MODE)
+            .build()
+        val poseDetector = PoseDetection.getClient(poseOptions)
+
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var eglContext: GlEglContext? = null
+        var decoderSurface: GlDecoderOutputSurface? = null
+        var compositor: GlQuadCompositor? = null
+
+        val pixelBuffer = ByteBuffer.allocateDirect(analysisW * analysisH * 4).order(ByteOrder.nativeOrder())
+        val reusableBitmap = Bitmap.createBitmap(analysisW, analysisH, Bitmap.Config.ARGB_8888)
+        val stMatrix = FloatArray(16)
+        val results = mutableListOf<RawFrameData>()
+
+        try {
+            extractor.setDataSource(context, uri, null)
+            val videoTrackIdx = findTrackIndex(extractor, "video/")
+            require(videoTrackIdx >= 0) { "Видеодорожка не найдена в файле" }
+            extractor.selectTrack(videoTrackIdx)
+            val inputFormat = extractor.getTrackFormat(videoTrackIdx)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"
+            // Force raw unrotated decoder output so we control rotation deterministically in GL
+            if (inputFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                inputFormat.setInteger(MediaFormat.KEY_ROTATION, 0)
+            }
+
+            eglContext = GlEglContext.createPbufferSurface(analysisW, analysisH)
+            eglContext.makeCurrent()
+            decoderSurface = GlDecoderOutputSurface()
+            compositor = GlQuadCompositor()
+
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(inputFormat, decoderSurface.surface, null, 0)
+            decoder.start()
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var lastAnalyzedTs = -1L
+            var previousBar: Point2D? = null
+
+            while (!outputDone) {
+                coroutineContext.ensureActive()
+
+                if (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inIdx)!!
+                        val sampleSize = extractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            val sampleTime = extractor.sampleTime
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    outIdx >= 0 -> {
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val tsUs = bufferInfo.presentationTimeUs
+                        val shouldAnalyze = bufferInfo.size > 0 &&
+                            (lastAnalyzedTs < 0L || (tsUs - lastAnalyzedTs) >= MIN_ANALYSIS_INTERVAL_US)
+
+                        decoder.releaseOutputBuffer(outIdx, shouldAnalyze)
+
+                        if (shouldAnalyze) {
+                            if (decoderSurface.awaitNewImage(2500L)) {
+                                decoderSurface.getTransformMatrix(stMatrix)
+                                val stAlreadyRotated = abs(stMatrix[1]) > 0.5f || abs(stMatrix[4]) > 0.5f
+                                val effectiveRot = if (stAlreadyRotated) 0 else metadata.rotationDegrees
+
+                                compositor.drawVideoFrame(
+                                    oesTextureId = decoderSurface.textureId,
+                                    stMatrix = stMatrix,
+                                    rotationDegrees = effectiveRot,
+                                    flipYForReadback = true,
+                                    viewportWidth = analysisW,
+                                    viewportHeight = analysisH
+                                )
+                                GLES20.glFinish()
+
+                                pixelBuffer.rewind()
+                                GLES20.glReadPixels(
+                                    0, 0, analysisW, analysisH,
+                                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuffer
+                                )
+                                pixelBuffer.rewind()
+                                reusableBitmap.copyPixelsFromBuffer(pixelBuffer)
+
+                                val inputImage = InputImage.fromBitmap(reusableBitmap, 0)
+                                val mlPose = poseDetector.process(inputImage).await()
+                                val landmarks = convertPose(mlPose, analysisW.toFloat(), analysisH.toFloat())
+
+                                // Optional barbell sleeve local contrast refinement
+                                val roughSide = pickSide(landmarks)
+                                val anchor = PowerliftingAnalyzer.deriveBarAnchor(landmarks, selectedLift, roughSide)
+                                val refinedBar = if (anchor != null) {
+                                    BarRefiner.refineBarPoint(reusableBitmap, anchor, previousBar)
+                                } else null
+                                if (refinedBar != null) previousBar = refinedBar
+
+                                results += RawFrameData(
+                                    timestampUs = tsUs,
+                                    pose = landmarks,
+                                    refinedBarPoint = refinedBar
+                                )
+                                lastAnalyzedTs = tsUs
+
+                                if (metadata.durationUs > 0L) {
+                                    onProgress((tsUs.toFloat() / metadata.durationUs.toFloat()).coerceIn(0f, 1f))
+                                }
+                            }
+                        }
+
+                        if (isEos) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            onProgress(1f)
+            return results
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            reusableBitmap.recycle()
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { extractor.release() }
+            runCatching { compositor?.release() }
+            runCatching { decoderSurface?.release() }
+            runCatching { eglContext?.release() }
+            runCatching { poseDetector.close() }
+        }
+    }
+
+    private fun pickSide(pose: PoseLandmarks?): BodySide {
+        if (pose == null) return BodySide.RIGHT
+        val l = (pose.leftShoulder?.confidence ?: 0f) + (pose.leftHip?.confidence ?: 0f)
+        val r = (pose.rightShoulder?.confidence ?: 0f) + (pose.rightHip?.confidence ?: 0f)
+        return if (l >= r) BodySide.LEFT else BodySide.RIGHT
+    }
+
+    private fun convertPose(pose: Pose, width: Float, height: Float): PoseLandmarks? {
+        fun lm(type: Int): Point2D? {
+            val landmark = pose.getPoseLandmark(type) ?: return null
+            if (landmark.inFrameLikelihood < MIN_LANDMARK_CONFIDENCE) return null
+            val nx = (landmark.position.x / width).coerceIn(0f, 1f)
+            val ny = (landmark.position.y / height).coerceIn(0f, 1f)
+            return Point2D(nx, ny, landmark.inFrameLikelihood)
+        }
+
+        val ls = lm(PoseLandmark.LEFT_SHOULDER)
+        val rs = lm(PoseLandmark.RIGHT_SHOULDER)
+        val lh = lm(PoseLandmark.LEFT_HIP)
+        val rh = lm(PoseLandmark.RIGHT_HIP)
+        if (ls == null && rs == null && lh == null && rh == null) return null
+
+        return PoseLandmarks(
+            nose = lm(PoseLandmark.NOSE),
+            leftShoulder = ls,
+            rightShoulder = rs,
+            leftElbow = lm(PoseLandmark.LEFT_ELBOW),
+            rightElbow = lm(PoseLandmark.RIGHT_ELBOW),
+            leftWrist = lm(PoseLandmark.LEFT_WRIST),
+            rightWrist = lm(PoseLandmark.RIGHT_WRIST),
+            leftHip = lh,
+            rightHip = rh,
+            leftKnee = lm(PoseLandmark.LEFT_KNEE),
+            rightKnee = lm(PoseLandmark.RIGHT_KNEE),
+            leftAnkle = lm(PoseLandmark.LEFT_ANKLE),
+            rightAnkle = lm(PoseLandmark.RIGHT_ANKLE),
+            leftHeel = lm(PoseLandmark.LEFT_HEEL),
+            rightHeel = lm(PoseLandmark.RIGHT_HEEL),
+            leftFootIndex = lm(PoseLandmark.LEFT_FOOT_INDEX),
+            rightFootIndex = lm(PoseLandmark.RIGHT_FOOT_INDEX)
+        )
+    }
+
+    internal fun findTrackIndex(extractor: MediaExtractor, mimePrefix: String): Int {
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+            if (mime.startsWith(mimePrefix)) return i
+        }
+        return -1
+    }
+}

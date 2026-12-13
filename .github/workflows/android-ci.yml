@@ -1,0 +1,71 @@
+name: Android CI & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    name: Test & Build APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit & real-video biomechanics tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build Debug APKs (arm64-v8a + armeabi-v7a + universal)
+        run: ./gradlew assembleDebug
+
+      - name: Prepare named APK artifacts
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-arm64-v8a-debug.apk dist/LiftLens-arm64-v8a.apk
+          cp app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk dist/LiftLens-armeabi-v7a.apk
+          cp app/build/outputs/apk/debug/app-universal-debug.apk dist/LiftLens-universal.apk
+          ls -lh dist/
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiftLens-APKs
+          path: dist/*.apk
+          retention-days: 30
+
+      - name: Upload test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: app/build/reports/tests/testDebugUnitTest/
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/LiftLens-arm64-v8a.apk
+            dist/LiftLens-armeabi-v7a.apk
+            dist/LiftLens-universal.apk

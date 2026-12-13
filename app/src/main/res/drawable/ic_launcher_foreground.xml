@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Glowing bar path curve -->
+    <path
+        android:pathData="M54,24 C50,42 58,64 54,84"
+        android:strokeWidth="4.5"
+        android:strokeColor="#FF22D3EE"
+        android:strokeLineCap="round" />
+    <!-- Barbell bar -->
+    <path
+        android:pathData="M24,52 L84,52"
+        android:strokeWidth="5"
+        android:strokeColor="#FFF97316"
+        android:strokeLineCap="round" />
+    <!-- Left plates -->
+    <path
+        android:fillColor="#FFF8FAFC"
+        android:pathData="M29,37 h6 v30 h-6 z" />
+    <path
+        android:fillColor="#FF94A3B8"
+        android:pathData="M22,42 h5 v20 h-5 z" />
+    <!-- Right plates -->
+    <path
+        android:fillColor="#FFF8FAFC"
+        android:pathData="M73,37 h6 v30 h-6 z" />
+    <path
+        android:fillColor="#FF94A3B8"
+        android:pathData="M81,42 h5 v20 h-5 z" />
+    <!-- Angle arc badge -->
+    <path
+        android:pathData="M45,70 A12,12 0 0,1 63,70"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FF4ADE80"
+        android:strokeLineCap="round" />
+</vector>

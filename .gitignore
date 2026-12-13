@@ -1,0 +1,33 @@
+# Android & Gradle build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+bin/
+gen/
+out/
+build/
+app/build/
+.gradle/
+captures/
+
+# Local environment & signing secrets
+local.properties
+*.jks
+*.keystore
+keystore.properties
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Personal video samples (keep local for testing, do not publish personal videos)
+samples/
+*.mp4
+*.mov
+*.mkv
+*.avi
