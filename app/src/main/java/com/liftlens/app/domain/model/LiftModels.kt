@@ -124,6 +124,7 @@ data class RepMetrics(
 
 data class AnalysisConfig(
     val selectedLift: LiftType = LiftType.AUTO,
+    val language: AppLanguage = AppLanguage.EN,
     val lifterHeightCm: Float = 175f,
     val strictIpfJudgeMode: Boolean = true,
     val drawSkeleton: Boolean = true,

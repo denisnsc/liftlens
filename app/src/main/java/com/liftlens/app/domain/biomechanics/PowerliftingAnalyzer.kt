@@ -2,6 +2,7 @@ package com.liftlens.app.domain.biomechanics
 
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AnalyzedFrame
+import com.liftlens.app.domain.model.AppLanguage
 import com.liftlens.app.domain.model.BodySide
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.MovementPhase
@@ -11,13 +12,15 @@ import com.liftlens.app.domain.model.RawFrameData
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.SetAnalysisResult
 import com.liftlens.app.domain.model.Verdict
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Core offline powerlifting biomechanics analyzer for Squat, Bench Press, and Deadlift.
- * Supports single-rep and multi-rep videos across profile, 3/4, and front camera angles.
+ * Supports single-rep and multi-rep videos across profile, 3/4, and front camera angles,
+ * with localized EN / DE / RU technique feedback.
  */
 object PowerliftingAnalyzer {
 
@@ -30,8 +33,14 @@ object PowerliftingAnalyzer {
         val safeWidth = videoWidth.coerceAtLeast(1)
         val safeHeight = videoHeight.coerceAtLeast(1)
         val aspectRatio = safeWidth.toFloat() / safeHeight.toFloat()
+        val lang = config.language
 
         if (rawFrames.isEmpty()) {
+            val emptyMsg = when (lang) {
+                AppLanguage.EN -> "Could not detect frames in this video. Try a side or 3/4-angle clip."
+                AppLanguage.DE -> "Es konnten keine Frames erkannt werden. Probiere ein Video aus Seiten- oder 3/4-Perspektive."
+                AppLanguage.RU -> "Не удалось распознать кадры видео. Попробуй другое видео в профиль или под углом 3/4."
+            }
             return SetAnalysisResult(
                 detectedLift = if (config.selectedLift == LiftType.AUTO) LiftType.SQUAT else config.selectedLift,
                 facingRight = true,
@@ -43,7 +52,7 @@ object PowerliftingAnalyzer {
                 frames = emptyList(),
                 reps = emptyList(),
                 overallVerdict = Verdict.BORDERLINE,
-                reportText = "Не удалось распознать кадры видео. Попробуй другое видео в профиль или под углом 3/4."
+                reportText = emptyMsg
             )
         }
 
@@ -51,14 +60,12 @@ object PowerliftingAnalyzer {
         val timestampsUs = LongArray(n) { rawFrames[it].timestampUs }
         val durationSec = ((timestampsUs.last() - timestampsUs.first()).coerceAtLeast(0L)) / 1_000_000f
 
-        // 1. Smooth poses across the sequence (bridging short plate/rack occlusions up to ~1.2s)
         val smoothedPoses = SignalSmoothing.smoothPoseSequence(
             rawFrames.map { it.pose },
             radius = 2,
             maxGapFrames = 24
         )
 
-        // 2. Orientation & Lift classification
         val orientation = LiftClassifier.detectOrientation(smoothedPoses, aspectRatio)
         val activeSide = orientation.activeSide
         val facingRight = orientation.facingRight
@@ -70,17 +77,14 @@ object PowerliftingAnalyzer {
             config.selectedLift
         }
 
-        // 3. Estimate metric calibration (cm per normalized Y unit) using body anthropometric proportions
         val cmPerNormY = estimateCmPerNormY(smoothedPoses, activeSide, aspectRatio, config.lifterHeightCm)
         val calibratedFemurNormY = (config.lifterHeightCm * 0.245f) / cmPerNormY
 
-        // 4. Build smoothed bar trajectory (hybrid refined bar point + lift-specific pose anchor)
         val rawBarPoints = List(n) { i ->
             rawFrames[i].refinedBarPoint ?: deriveBarAnchor(smoothedPoses[i], detectedLift, activeSide, isFrontView)
         }
         val smoothedBarPoints = SignalSmoothing.smoothPoints(rawBarPoints, radius = 2, maxGapFrames = 18)
 
-        // Build continuous barX / barY arrays & validMask for rep segmentation
         val barX = FloatArray(n)
         val barY = FloatArray(n)
         val validMask = BooleanArray(n)
@@ -101,11 +105,8 @@ object PowerliftingAnalyzer {
             }
         }
         val smoothBarY = SignalSmoothing.smoothFloatSeries(barY, radius = 2)
-
-        // 5. Compute vertical velocity (m/s, positive = upward)
         val velocityMps = SignalSmoothing.computeUpwardVelocity(smoothBarY, timestampsUs, cmPerNormY)
 
-        // 6. Segment multi-rep set
         val minRomCm = when (detectedLift) {
             LiftType.BENCH -> 16f
             LiftType.SQUAT -> 26f
@@ -125,7 +126,6 @@ object PowerliftingAnalyzer {
             aspectRatio = aspectRatio
         )
 
-        // 7. Evaluate each candidate segment and filter out non-lift artifacts (e.g. walking off platform)
         val frameRepNumbers = arrayOfNulls<Int>(n)
         val framePhases = Array(n) { MovementPhase.IDLE }
         val frameRefX = FloatArray(n) { idx -> smoothedBarPoints[idx]?.x ?: 0.5f }
@@ -134,7 +134,6 @@ object PowerliftingAnalyzer {
         val repMetricsList = mutableListOf<RepMetrics>()
 
         for (seg in rawSegments) {
-            // For deadlift, reject false segments where the lifter starts standing completely upright (> 68° back angle)
             if (detectedLift == LiftType.DEADLIFT) {
                 val startPose = smoothedPoses[seg.startIdx]
                 val s = startPose?.shoulder(activeSide) ?: startPose?.leftShoulder ?: startPose?.rightShoulder
@@ -161,7 +160,8 @@ object PowerliftingAnalyzer {
                 aspectRatio = aspectRatio,
                 cmPerNormY = cmPerNormY,
                 calibratedFemurNormY = calibratedFemurNormY,
-                strictIpf = config.strictIpfJudgeMode
+                strictIpf = config.strictIpfJudgeMode,
+                lang = lang
             )
             repMetricsList += repMetrics
 
@@ -193,7 +193,6 @@ object PowerliftingAnalyzer {
             }
         }
 
-        // 8. Build AnalyzedFrame list
         val analyzedFrames = List(n) { i ->
             val pose = smoothedPoses[i]
             val bar = smoothedBarPoints[i]
@@ -316,11 +315,6 @@ object PowerliftingAnalyzer {
         }
     }
 
-    /**
-     * Derive barbell position from pose landmarks.
-     * In front views, uses the midpoint between left and right shoulders/wrists (true bar center)
-     * so missing one wrist never teleports the tracked point across the lifter's body width.
-     */
     fun deriveBarAnchor(
         pose: PoseLandmarks?,
         liftType: LiftType,
@@ -374,7 +368,6 @@ object PowerliftingAnalyzer {
             }
         }
 
-        // Profile / 3/4 view: stay strictly consistent on active side!
         val shoulder = pose.shoulder(side) ?: pose.leftShoulder ?: pose.rightShoulder
         val wrist = pose.wrist(side)
 
@@ -391,15 +384,11 @@ object PowerliftingAnalyzer {
                 }
             }
             LiftType.BENCH, LiftType.DEADLIFT -> {
-                // In profile view, prefer camera-facing wrist; only fall back if active side absent
                 wrist ?: pose.leftWrist ?: pose.rightWrist
             }
         }
     }
 
-    /**
-     * Calibrate normalized-Y to centimeters using detected torso and femur lengths.
-     */
     private fun estimateCmPerNormY(
         poses: List<PoseLandmarks?>,
         side: BodySide,
@@ -446,7 +435,8 @@ object PowerliftingAnalyzer {
         aspectRatio: Float,
         cmPerNormY: Float,
         calibratedFemurNormY: Float,
-        strictIpf: Boolean
+        strictIpf: Boolean,
+        lang: AppLanguage
     ): RepMetrics {
         val startTimeSec = timestampsUs[seg.startIdx] / 1_000_000f
         val endTimeSec = timestampsUs[seg.endIdx] / 1_000_000f
@@ -501,73 +491,19 @@ object PowerliftingAnalyzer {
 
         return when (liftType) {
             LiftType.SQUAT, LiftType.AUTO -> evaluateSquatRep(
-                seg = seg,
-                poses = poses,
-                activeSide = activeSide,
-                isFrontView = isFrontView,
-                aspectRatio = aspectRatio,
-                calibratedFemurNormY = calibratedFemurNormY,
-                startTimeSec = startTimeSec,
-                endTimeSec = endTimeSec,
-                eccentricSec = eccentricSec,
-                pauseDurationSec = pauseDurationSec,
-                concentricSec = concentricSec,
-                peakVel = peakVel,
-                meanVel = meanVel,
-                romCm = romCm,
-                maxFwdCm = maxFwdCm,
-                maxBackCm = maxBackCm,
-                totalDriftCm = totalDriftCm,
-                strictIpf = strictIpf,
-                issues = issues,
-                highlights = highlights
+                seg, poses, activeSide, isFrontView, aspectRatio, calibratedFemurNormY,
+                startTimeSec, endTimeSec, eccentricSec, pauseDurationSec, concentricSec,
+                peakVel, meanVel, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
             )
-
             LiftType.BENCH -> evaluateBenchRep(
-                seg = seg,
-                poses = poses,
-                barPoints = barPoints,
-                activeSide = activeSide,
-                isFrontView = isFrontView,
-                aspectRatio = aspectRatio,
-                cmPerNormY = cmPerNormY,
-                startTimeSec = startTimeSec,
-                endTimeSec = endTimeSec,
-                eccentricSec = eccentricSec,
-                pauseDurationSec = pauseDurationSec,
-                concentricSec = concentricSec,
-                peakVel = peakVel,
-                meanVel = meanVel,
-                romCm = romCm,
-                maxFwdCm = maxFwdCm,
-                maxBackCm = maxBackCm,
-                totalDriftCm = totalDriftCm,
-                strictIpf = strictIpf,
-                issues = issues,
-                highlights = highlights
+                seg, poses, barPoints, activeSide, isFrontView, aspectRatio, cmPerNormY,
+                startTimeSec, endTimeSec, eccentricSec, pauseDurationSec, concentricSec,
+                peakVel, meanVel, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
             )
-
             LiftType.DEADLIFT -> evaluateDeadliftRep(
-                seg = seg,
-                poses = poses,
-                velocityMps = velocityMps,
-                activeSide = activeSide,
-                aspectRatio = aspectRatio,
-                cmPerNormY = cmPerNormY,
-                startTimeSec = startTimeSec,
-                endTimeSec = endTimeSec,
-                eccentricSec = eccentricSec,
-                pauseDurationSec = pauseDurationSec,
-                concentricSec = concentricSec,
-                peakVel = peakVel,
-                meanVel = meanVel,
-                romCm = romCm,
-                maxFwdCm = maxFwdCm,
-                maxBackCm = maxBackCm,
-                totalDriftCm = totalDriftCm,
-                strictIpf = strictIpf,
-                issues = issues,
-                highlights = highlights
+                seg, poses, velocityMps, activeSide, aspectRatio, cmPerNormY,
+                startTimeSec, endTimeSec, eccentricSec, pauseDurationSec, concentricSec,
+                peakVel, meanVel, romCm, maxFwdCm, maxBackCm, totalDriftCm, strictIpf, lang, issues, highlights
             )
         }
     }
@@ -591,13 +527,13 @@ object PowerliftingAnalyzer {
         maxBackCm: Float,
         totalDriftCm: Float,
         strictIpf: Boolean,
+        lang: AppLanguage,
         issues: MutableList<String>,
         highlights: MutableList<String>
     ): RepMetrics {
         val windowLo = max(seg.startIdx, seg.turnaroundIdx - 3)
         val windowHi = min(seg.endIdx, seg.turnaroundIdx + 3)
 
-        // Precompute fallback knee position within this rep in case rack safety bar occludes knee at exact bottom
         val fallbackKnee = findNearestKnee(poses, seg.turnaroundIdx, seg.startIdx, seg.endIdx, activeSide)
 
         var minDepthDeg = Float.POSITIVE_INFINITY
@@ -632,7 +568,6 @@ object PowerliftingAnalyzer {
             }
         }
 
-        // Check true "good-morning" squat (only meaningful in side/3-4 view, requires >= 12° lean increase AND >= 38° lean)
         val bottomTorsoLean = if (bottomLeans.isNotEmpty()) {
             bottomLeans.sorted()[bottomLeans.size / 2]
         } else 0f
@@ -660,42 +595,79 @@ object PowerliftingAnalyzer {
         val borderlineCutoff = if (strictIpf) 2.5f else 4.5f
 
         if (depthValue != null) {
+            val dStr = formatSignedDeg(depthValue)
             when {
                 depthValue <= goodDepthCutoff -> {
-                    highlights += "Уверенный досед (${formatSignedDeg(depthValue)} к параллели)"
+                    highlights += when (lang) {
+                        AppLanguage.EN -> "Solid depth ($dStr below parallel)"
+                        AppLanguage.DE -> "Klare Tiefe ($dStr unter Parallel)"
+                        AppLanguage.RU -> "Уверенный досед ($dStr к параллели)"
+                    }
                 }
                 depthValue <= borderlineCutoff -> {
                     verdict = Verdict.BORDERLINE
-                    issues += "Глубина на грани параллели (${formatSignedDeg(depthValue)}) — судьи IPF могут не засчитать"
+                    issues += when (lang) {
+                        AppLanguage.EN -> "Borderline depth ($dStr) — IPF judges may call it high"
+                        AppLanguage.DE -> "Grenzwertige Tiefe ($dStr) — IPF-Kampfrichter könnten abwinken"
+                        AppLanguage.RU -> "Глубина на грани параллели ($dStr) — судьи IPF могут не засчитать"
+                    }
                 }
                 else -> {
                     verdict = Verdict.NO_LIFT
-                    issues += "Недосед (${formatSignedDeg(depthValue)} выше параллели)"
+                    issues += when (lang) {
+                        AppLanguage.EN -> "High squat ($dStr above parallel)"
+                        AppLanguage.DE -> "Zu hoch ($dStr über Parallel)"
+                        AppLanguage.RU -> "Недосед ($dStr выше параллели)"
+                    }
                 }
             }
         }
 
         if (!isFrontView && maxTorsoLean > 52f) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-            issues += "Сильный наклон корпуса вперёд (${maxTorsoLean.toInt()}°)"
+            issues += when (lang) {
+                AppLanguage.EN -> "Excessive forward torso lean (${maxTorsoLean.toInt()}°)"
+                AppLanguage.DE -> "Starke Vorlage des Oberkörpers (${maxTorsoLean.toInt()}°)"
+                AppLanguage.RU -> "Сильный наклон корпуса вперёд (${maxTorsoLean.toInt()}°)"
+            }
         }
         if (hipRiseBeforeShoulders) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-            issues += "Таз уходит вверх быстрее плеч на выходе из нижней точки («клёвок»)"
+            issues += when (lang) {
+                AppLanguage.EN -> "Hips rise faster than shoulders out of the hole (good-morning pattern)"
+                AppLanguage.DE -> "Hüfte steigt schneller als die Schultern aus dem Loch (Good-Morning-Tendenz)"
+                AppLanguage.RU -> "Таз уходит вверх быстрее плеч на выходе из нижней точки («клёвок»)"
+            }
         }
         if (isFrontView) {
             if (totalDriftCm > 9.5f) {
                 if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-                issues += "Заметное боковое смещение грифа (${"%.1f".format(totalDriftCm)} см) — контролируй симметрию"
+                issues += when (lang) {
+                    AppLanguage.EN -> "Noticeable lateral bar shift (${fmt1(totalDriftCm)} cm) — focus on symmetry"
+                    AppLanguage.DE -> "Deutliche seitliche Hantelabweichung (${fmt1(totalDriftCm)} cm) — auf Symmetrie achten"
+                    AppLanguage.RU -> "Заметное боковое смещение грифа (${fmt1(totalDriftCm)} см) — контролируй симметрию"
+                }
             } else if (totalDriftCm in 0.1f..6.0f) {
-                highlights += "Ровное симметричное движение грифа (разброс ${"%.1f".format(totalDriftCm)} см)"
+                highlights += when (lang) {
+                    AppLanguage.EN -> "Balanced symmetrical bar path (${fmt1(totalDriftCm)} cm spread)"
+                    AppLanguage.DE -> "Symmetrischer Hantelpfad (${fmt1(totalDriftCm)} cm Abweichung)"
+                    AppLanguage.RU -> "Ровное симметричное движение грифа (разброс ${fmt1(totalDriftCm)} см)"
+                }
             }
         } else {
             if (maxFwdCm > 8.5f) {
                 if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-                issues += "Смещение грифа вперёд на ${"%.1f".format(maxFwdCm)} см — держи центр тяжести на середине стопы"
+                issues += when (lang) {
+                    AppLanguage.EN -> "Bar drifts forward by ${fmt1(maxFwdCm)} cm — keep balance over midfoot"
+                    AppLanguage.DE -> "Hantel wandert ${fmt1(maxFwdCm)} cm nach vorne — Druck auf Mittelfuß halten"
+                    AppLanguage.RU -> "Смещение грифа вперёд на ${fmt1(maxFwdCm)} см — держи центр тяжести на середине стопы"
+                }
             } else if (totalDriftCm in 0.1f..6.5f) {
-                highlights += "Ровная вертикальная траектория грифа (разброс ${"%.1f".format(totalDriftCm)} см)"
+                highlights += when (lang) {
+                    AppLanguage.EN -> "Straight vertical bar path (${fmt1(totalDriftCm)} cm spread)"
+                    AppLanguage.DE -> "Sauberer vertikaler Hantelpfad (${fmt1(totalDriftCm)} cm Abweichung)"
+                    AppLanguage.RU -> "Ровная вертикальная траектория грифа (разброс ${fmt1(totalDriftCm)} см)"
+                }
             }
         }
 
@@ -770,6 +742,7 @@ object PowerliftingAnalyzer {
         maxBackCm: Float,
         totalDriftCm: Float,
         strictIpf: Boolean,
+        lang: AppLanguage,
         issues: MutableList<String>,
         highlights: MutableList<String>
     ): RepMetrics {
@@ -804,30 +777,55 @@ object PowerliftingAnalyzer {
         var verdict = Verdict.GOOD_LIFT
 
         val pauseCutoff = if (strictIpf) 0.45f else 0.25f
+        val pStr = fmt2(pauseDurationSec)
         when {
             pauseDurationSec >= pauseCutoff -> {
-                highlights += "Чёткая пауза на груди (${"%.2f".format(pauseDurationSec)}с)"
+                highlights += when (lang) {
+                    AppLanguage.EN -> "Clear chest pause (${pStr}s)"
+                    AppLanguage.DE -> "Saubere Pause auf der Brust (${pStr}s)"
+                    AppLanguage.RU -> "Чёткая пауза на груди (${pStr}с)"
+                }
             }
             pauseDurationSec >= 0.20f -> {
                 verdict = Verdict.BORDERLINE
-                issues += "Короткая пауза на груди (${"%.2f".format(pauseDurationSec)}с) — для соревновательного жима нужна чёткая фиксация"
+                issues += when (lang) {
+                    AppLanguage.EN -> "Short chest pause (${pStr}s) — competition bench requires a distinct pause"
+                    AppLanguage.DE -> "Kurze Brustpause (${pStr}s) — im Wettkampf ist ein klarer Stopp nötig"
+                    AppLanguage.RU -> "Короткая пауза на груди (${pStr}с) — для соревновательного жима нужна чёткая фиксация"
+                }
             }
             else -> {
                 verdict = if (strictIpf) Verdict.NO_LIFT else Verdict.BORDERLINE
-                issues += "Жим в отбив / без паузы (${"%.2f".format(pauseDurationSec)}с)"
+                issues += when (lang) {
+                    AppLanguage.EN -> "Touch-and-go / no pause on chest (${pStr}s)"
+                    AppLanguage.DE -> "Touch-and-Go / keine Pause auf der Brust (${pStr}s)"
+                    AppLanguage.RU -> "Жим в отбив / без паузы (${pStr}с)"
+                }
             }
         }
 
         if (lockoutElbowDeg in 60f..158f) {
             verdict = Verdict.NO_LIFT
-            issues += "Нет полного локаута локтей вверху (${lockoutElbowDeg.toInt()}°)"
+            issues += when (lang) {
+                AppLanguage.EN -> "Incomplete elbow lockout at top (${lockoutElbowDeg.toInt()}°)"
+                AppLanguage.DE -> "Kein voller Ellbogen-Lockout oben (${lockoutElbowDeg.toInt()}°)"
+                AppLanguage.RU -> "Нет полного локаута локтей вверху (${lockoutElbowDeg.toInt()}°)"
+            }
         } else if (lockoutElbowDeg >= 165f) {
-            highlights += "Уверенный локаут (${lockoutElbowDeg.toInt()}°)"
+            highlights += when (lang) {
+                AppLanguage.EN -> "Solid elbow lockout (${lockoutElbowDeg.toInt()}°)"
+                AppLanguage.DE -> "Sicherer Lockout (${lockoutElbowDeg.toInt()}°)"
+                AppLanguage.RU -> "Уверенный локаут (${lockoutElbowDeg.toInt()}°)"
+            }
         }
 
         if (!isFrontView && bottomForearmDev in 18f..65f) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-            issues += "Предплечье завалено от вертикали на ${bottomForearmDev.toInt()}° в нижней точке"
+            issues += when (lang) {
+                AppLanguage.EN -> "Forearm off vertical by ${bottomForearmDev.toInt()}° at chest"
+                AppLanguage.DE -> "Unterarm im unteren Punkt um ${bottomForearmDev.toInt()}° aus der Vertikalen"
+                AppLanguage.RU -> "Предплечье завалено от вертикали на ${bottomForearmDev.toInt()}° в нижней точке"
+            }
         }
 
         return RepMetrics(
@@ -876,6 +874,7 @@ object PowerliftingAnalyzer {
         maxBackCm: Float,
         totalDriftCm: Float,
         strictIpf: Boolean,
+        lang: AppLanguage,
         issues: MutableList<String>,
         highlights: MutableList<String>
     ): RepMetrics {
@@ -916,7 +915,6 @@ object PowerliftingAnalyzer {
             hipRiseCm > 6.0f && (hipRiseCm - shoulderRiseCm) > 5.5f
         } else false
 
-        // Require sustained downward velocity dip during middle of pull (avoid single-frame jitter)
         var hitchingDetected = false
         val pullLen = seg.turnaroundIdx - seg.startIdx
         if (pullLen >= 8) {
@@ -943,28 +941,56 @@ object PowerliftingAnalyzer {
 
         if (maxLockoutHip in 1f..lockoutHipCutoff) {
             verdict = Verdict.NO_LIFT
-            issues += "Недотяг в тазу на локауте (${maxLockoutHip.toInt()}°)"
+            issues += when (lang) {
+                AppLanguage.EN -> "Incomplete hip lockout at top (${maxLockoutHip.toInt()}°)"
+                AppLanguage.DE -> "Hüfte oben nicht vollständig gestreckt (${maxLockoutHip.toInt()}°)"
+                AppLanguage.RU -> "Недотяг в тазу на локауте (${maxLockoutHip.toInt()}°)"
+            }
         }
         if (maxLockoutKnee in 1f..lockoutKneeCutoff) {
             verdict = Verdict.NO_LIFT
-            issues += "Мягкие колени в верхней точке (${maxLockoutKnee.toInt()}°)"
+            issues += when (lang) {
+                AppLanguage.EN -> "Soft knees at lockout (${maxLockoutKnee.toInt()}°)"
+                AppLanguage.DE -> "Weiche Knie im Lockout (${maxLockoutKnee.toInt()}°)"
+                AppLanguage.RU -> "Мягкие колени в верхней точке (${maxLockoutKnee.toInt()}°)"
+            }
         }
         if (maxLockoutHip >= lockoutHipCutoff && maxLockoutKnee >= lockoutKneeCutoff) {
-            highlights += "Чёткий локаут (таз ${maxLockoutHip.toInt()}°, колени ${maxLockoutKnee.toInt()}°)"
+            highlights += when (lang) {
+                AppLanguage.EN -> "Clean lockout (hips ${maxLockoutHip.toInt()}°, knees ${maxLockoutKnee.toInt()}°)"
+                AppLanguage.DE -> "Sauberer Lockout (Hüfte ${maxLockoutHip.toInt()}°, Knie ${maxLockoutKnee.toInt()}°)"
+                AppLanguage.RU -> "Чёткий локаут (таз ${maxLockoutHip.toInt()}°, колени ${maxLockoutKnee.toInt()}°)"
+            }
         }
         if (hitchingDetected) {
             verdict = Verdict.NO_LIFT
-            issues += "Замечено проседание грифа / подбив по ходу подъёма"
+            issues += when (lang) {
+                AppLanguage.EN -> "Downward bar dip / hitching detected during the pull"
+                AppLanguage.DE -> "Absacken der Hantel / Hitching während des Zuges erkannt"
+                AppLanguage.RU -> "Замечено проседание грифа / подбив по ходу подъёма"
+            }
         }
         if (hipsShotUpEarly) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-            issues += "Таз улетает вверх раньше отрыва штанги — выбери люфт грифа и напряги широчайшие на старте"
+            issues += when (lang) {
+                AppLanguage.EN -> "Hips shoot up before bar breaks off — pull the slack out and engage lats"
+                AppLanguage.DE -> "Hüfte schießt vor dem Abheben hoch — Spannung aufbauen und Lat aktivieren"
+                AppLanguage.RU -> "Таз улетает вверх раньше отрыва штанги — выбери люфт грифа и напряги широчайшие на старте"
+            }
         }
         if (maxFwdCm > 7.5f) {
             if (verdict == Verdict.GOOD_LIFT) verdict = Verdict.BORDERLINE
-            issues += "Гриф уходит от голеней вперёд на ${"%.1f".format(maxFwdCm)} см"
+            issues += when (lang) {
+                AppLanguage.EN -> "Bar drifts forward off shins by ${fmt1(maxFwdCm)} cm"
+                AppLanguage.DE -> "Hantel wandert ${fmt1(maxFwdCm)} cm von den Schienbeinen weg"
+                AppLanguage.RU -> "Гриф уходит от голеней вперёд на ${fmt1(maxFwdCm)} см"
+            }
         } else if (totalDriftCm in 0.1f..6.5f) {
-            highlights += "Гриф идёт плотно вдоль ног (отклонение ${"%.1f".format(totalDriftCm)} см)"
+            highlights += when (lang) {
+                AppLanguage.EN -> "Bar stays tight along legs (${fmt1(totalDriftCm)} cm spread)"
+                AppLanguage.DE -> "Hantel bleibt eng an den Beinen (${fmt1(totalDriftCm)} cm Abweichung)"
+                AppLanguage.RU -> "Гриф идёт плотно вдоль ног (отклонение ${fmt1(totalDriftCm)} см)"
+            }
         }
 
         return RepMetrics(
@@ -996,6 +1022,9 @@ object PowerliftingAnalyzer {
 
     fun formatSignedDeg(deg: Float): String {
         val sign = if (deg > 0.05f) "+" else ""
-        return "$sign${"%.1f".format(deg)}°"
+        return "$sign${String.format(Locale.US, "%.1f", deg)}°"
     }
+
+    private fun fmt1(v: Float): String = String.format(Locale.US, "%.1f", v)
+    private fun fmt2(v: Float): String = String.format(Locale.US, "%.2f", v)
 }

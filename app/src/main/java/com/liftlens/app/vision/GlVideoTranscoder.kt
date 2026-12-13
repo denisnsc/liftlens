@@ -64,7 +64,7 @@ object GlVideoTranscoder {
         try {
             videoExtractor.setDataSource(context, inputUri, null)
             val videoTrackIdx = PoseFrameExtractor.findTrackIndex(videoExtractor, "video/")
-            require(videoTrackIdx >= 0) { "Видеодорожка не найдена" }
+            require(videoTrackIdx >= 0) { "No video track found" }
             videoExtractor.selectTrack(videoTrackIdx)
             val inputVideoFormat = videoExtractor.getTrackFormat(videoTrackIdx)
             val inputMime = inputVideoFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"

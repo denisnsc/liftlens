@@ -107,7 +107,7 @@ object PoseFrameExtractor {
         try {
             extractor.setDataSource(context, uri, null)
             val videoTrackIdx = findTrackIndex(extractor, "video/")
-            require(videoTrackIdx >= 0) { "Видеодорожка не найдена в файле" }
+            require(videoTrackIdx >= 0) { "No video track found in file" }
             extractor.selectTrack(videoTrackIdx)
             val inputFormat = extractor.getTrackFormat(videoTrackIdx)
             val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"

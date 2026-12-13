@@ -46,7 +46,6 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -71,6 +70,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
 import com.liftlens.app.domain.model.AnalysisConfig
+import com.liftlens.app.domain.model.AppLanguage
+import com.liftlens.app.domain.model.AppStrings
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.RepMetrics
 import com.liftlens.app.domain.model.SetAnalysisResult
@@ -94,6 +95,7 @@ import java.util.Locale
 @Composable
 fun LiftLensScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsState()
+    val lang = state.config.language
     val context = LocalContext.current
 
     val videoPicker = rememberLauncherForActivityResult(
@@ -118,30 +120,35 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                             imageVector = Icons.Default.FitnessCenter,
                             contentDescription = null,
                             tint = AccentCyan,
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(22.dp)
                         )
-                        Spacer(Modifier.width(10.dp))
+                        Spacer(Modifier.width(8.dp))
                         Column {
                             Text(
                                 text = "LiftLens",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 19.sp,
+                                fontSize = 18.sp,
                                 color = TextPrimary
                             )
                             Text(
-                                text = "Офлайн-разбор техники • Присед / Жим / Тяга",
-                                fontSize = 11.sp,
-                                color = TextSecondary
+                                text = AppStrings.appSubtitle(lang),
+                                fontSize = 10.sp,
+                                color = TextSecondary,
+                                maxLines = 1
                             )
                         }
                     }
                 },
                 actions = {
+                    LanguageSwitcher(
+                        selected = lang,
+                        onSelect = { viewModel.selectLanguage(it) }
+                    )
                     if (state.inputVideoUri != null && !state.isAnalyzing) {
                         IconButton(onClick = { launchPicker() }) {
                             Icon(
                                 imageVector = Icons.Default.VideoLibrary,
-                                contentDescription = "Выбрать другое видео",
+                                contentDescription = AppStrings.pickAnotherVideoCd(lang),
                                 tint = TextPrimary
                             )
                         }
@@ -161,11 +168,12 @@ fun LiftLensScreen(viewModel: MainViewModel) {
         ) {
             when {
                 state.inputVideoUri == null -> {
-                    EmptyPickerHero(onPickVideo = { launchPicker() })
+                    EmptyPickerHero(lang = lang, onPickVideo = { launchPicker() })
                 }
 
                 state.isAnalyzing -> {
                     AnalysisProgressCard(
+                        lang = lang,
                         stage = state.progress.stageTitle,
                         fraction = state.progress.fraction,
                         onCancel = { viewModel.cancelAnalysis() }
@@ -177,6 +185,7 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                         state = state,
                         result = state.result!!,
                         outputFile = state.outputVideoFile!!,
+                        lang = lang,
                         onToggleOriginal = { viewModel.toggleShowOriginal(it) },
                         onSeekRep = { sec -> viewModel.seekToSecond(sec) },
                         onSeekHandled = { viewModel.clearSeekRequest() },
@@ -184,21 +193,23 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                             TelegramShareHelper.shareToTelegram(
                                 context,
                                 state.outputVideoFile!!,
-                                state.result!!.reportText
+                                state.result!!.reportText,
+                                lang
                             )
                         },
                         onShareOther = {
                             TelegramShareHelper.shareGeneric(
                                 context,
                                 state.outputVideoFile!!,
-                                state.result!!.reportText
+                                state.result!!.reportText,
+                                lang
                             )
                         },
                         onCopyText = {
-                            TelegramShareHelper.copyReportToClipboard(context, state.result!!.reportText)
+                            TelegramShareHelper.copyReportToClipboard(context, state.result!!.reportText, lang)
                         },
                         onSaveGallery = {
-                            TelegramShareHelper.saveVideoToGallery(context, state.outputVideoFile!!)
+                            TelegramShareHelper.saveVideoToGallery(context, state.outputVideoFile!!, lang)
                         },
                         onReanalyze = { viewModel.startAnalysis() },
                         onPickAnother = { launchPicker() }
@@ -208,6 +219,7 @@ fun LiftLensScreen(viewModel: MainViewModel) {
                 else -> {
                     SetupAndLaunchSection(
                         state = state,
+                        lang = lang,
                         onSelectLift = { viewModel.selectLiftType(it) },
                         onHeightChange = { viewModel.setLifterHeight(it) },
                         onStrictChange = { viewModel.setStrictIpf(it) },
@@ -244,7 +256,44 @@ fun LiftLensScreen(viewModel: MainViewModel) {
 }
 
 @Composable
-private fun EmptyPickerHero(onPickVideo: () -> Unit) {
+private fun LanguageSwitcher(
+    selected: AppLanguage,
+    onSelect: (AppLanguage) -> Unit
+) {
+    Surface(
+        color = SurfaceElevated,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.padding(end = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AppLanguage.entries.forEach { lang ->
+                val isSelected = lang == selected
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) AccentCyan else Color.Transparent)
+                        .clickable { onSelect(lang) }
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = lang.code,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSelected) Color(0xFF06202A) else TextSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyPickerHero(lang: AppLanguage, onPickVideo: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         shape = RoundedCornerShape(22.dp),
@@ -276,7 +325,7 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
             }
 
             Text(
-                text = "Анализ техники пауэрлифтинга",
+                text = AppStrings.heroTitle(lang),
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = TextPrimary,
@@ -284,7 +333,7 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
             )
 
             Text(
-                text = "100% офлайн на телефоне — без серверов и API.\nСчитает все повторы в подходе, рисует траекторию штанги, углы (досед, спина, локти) и формирует разбор для Telegram.",
+                text = AppStrings.heroDescription(lang),
                 fontSize = 14.sp,
                 color = TextSecondary,
                 textAlign = TextAlign.Center,
@@ -300,7 +349,7 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
             ) {
                 Icon(Icons.Default.VideoLibrary, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Выбрать видео подхода", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(AppStrings.pickVideoButton(lang), fontWeight = FontWeight.Bold, fontSize = 15.sp)
             }
         }
     }
@@ -313,13 +362,13 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = "Как быстро кидать видео из Telegram?",
+                text = AppStrings.telegramTipTitle(lang),
                 fontWeight = FontWeight.SemiBold,
                 color = TelegramBlue,
                 fontSize = 14.sp
             )
             Text(
-                text = "1. Открой видео подхода в чате Telegram\n2. Нажми «Поделиться» → выбери LiftLens\n3. Через несколько секунд отправь готовое видео с разбором обратно в чат!",
+                text = AppStrings.telegramTipBody(lang),
                 color = TextPrimary,
                 fontSize = 13.sp,
                 lineHeight = 19.sp
@@ -332,6 +381,7 @@ private fun EmptyPickerHero(onPickVideo: () -> Unit) {
 @Composable
 private fun SetupAndLaunchSection(
     state: MainUiState,
+    lang: AppLanguage,
     onSelectLift: (LiftType) -> Unit,
     onHeightChange: (Float) -> Unit,
     onStrictChange: (Boolean) -> Unit,
@@ -348,7 +398,7 @@ private fun SetupAndLaunchSection(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "Видео получено через «Поделиться» — проверь настройки и жми старт",
+                text = AppStrings.receivedFromShareBanner(lang),
                 color = TelegramBlue,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
@@ -375,7 +425,7 @@ private fun SetupAndLaunchSection(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Упражнение", fontWeight = FontWeight.SemiBold, color = TextPrimary, fontSize = 15.sp)
+            Text(AppStrings.exerciseSectionTitle(lang), fontWeight = FontWeight.SemiBold, color = TextPrimary, fontSize = 15.sp)
 
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -386,7 +436,12 @@ private fun SetupAndLaunchSection(
                     FilterChip(
                         selected = selected,
                         onClick = { onSelectLift(lift) },
-                        label = { Text(lift.shortRu, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal) },
+                        label = {
+                            Text(
+                                AppStrings.liftShort(lift, lang),
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = AccentCyan.copy(alpha = 0.22f),
                             selectedLabelColor = AccentCyan
@@ -397,6 +452,7 @@ private fun SetupAndLaunchSection(
 
             ConfigToggles(
                 config = state.config,
+                lang = lang,
                 onHeightChange = onHeightChange,
                 onStrictChange = onStrictChange,
                 onToggleSkeleton = onToggleSkeleton,
@@ -415,7 +471,7 @@ private fun SetupAndLaunchSection(
     ) {
         Icon(Icons.Default.PlayArrow, contentDescription = null)
         Spacer(Modifier.width(8.dp))
-        Text("Анализировать подход (офлайн)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Text(AppStrings.analyzeButton(lang), fontWeight = FontWeight.Bold, fontSize = 16.sp)
     }
 
     OutlinedButton(
@@ -423,7 +479,7 @@ private fun SetupAndLaunchSection(
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Text("Выбрать другое видео", color = TextSecondary)
+        Text(AppStrings.chooseDifferentVideo(lang), color = TextSecondary)
     }
 }
 
@@ -431,6 +487,7 @@ private fun SetupAndLaunchSection(
 @Composable
 private fun ConfigToggles(
     config: AnalysisConfig,
+    lang: AppLanguage,
     onHeightChange: (Float) -> Unit,
     onStrictChange: (Boolean) -> Unit,
     onToggleSkeleton: (Boolean) -> Unit,
@@ -444,8 +501,8 @@ private fun ConfigToggles(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Строгий судья IPF", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                Text("Жёсткий досед ниже параллели и пауза в жиме", color = TextSecondary, fontSize = 12.sp)
+                Text(AppStrings.strictIpfTitle(lang), color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(AppStrings.strictIpfSubtitle(lang), color = TextSecondary, fontSize = 12.sp)
             }
             Switch(checked = config.strictIpfJudgeMode, onCheckedChange = onStrictChange)
         }
@@ -455,8 +512,13 @@ private fun ConfigToggles(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Рост атлета (для масштаба см и м/с)", color = TextSecondary, fontSize = 12.sp)
-                Text("${config.lifterHeightCm.toInt()} см", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(AppStrings.lifterHeightLabel(lang), color = TextSecondary, fontSize = 12.sp)
+                Text(
+                    "${config.lifterHeightCm.toInt()} ${AppStrings.unitCm(lang)}",
+                    color = AccentCyan,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
             }
             Slider(
                 value = config.lifterHeightCm,
@@ -466,22 +528,22 @@ private fun ConfigToggles(
             )
         }
 
-        Text("Что рисовать на видео", color = TextSecondary, fontSize = 12.sp)
+        Text(AppStrings.overlayOptionsLabel(lang), color = TextSecondary, fontSize = 12.sp)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = config.drawBarPath,
                 onClick = { onToggleBarPath(!config.drawBarPath) },
-                label = { Text("Траектория") }
+                label = { Text(AppStrings.chipBarPath(lang)) }
             )
             FilterChip(
                 selected = config.drawSkeleton,
                 onClick = { onToggleSkeleton(!config.drawSkeleton) },
-                label = { Text("Скелет") }
+                label = { Text(AppStrings.chipSkeleton(lang)) }
             )
             FilterChip(
                 selected = config.drawAngles,
                 onClick = { onToggleAngles(!config.drawAngles) },
-                label = { Text("Углы") }
+                label = { Text(AppStrings.chipAngles(lang)) }
             )
         }
     }
@@ -489,6 +551,7 @@ private fun ConfigToggles(
 
 @Composable
 private fun AnalysisProgressCard(
+    lang: AppLanguage,
     stage: String,
     fraction: Float,
     onCancel: () -> Unit
@@ -511,7 +574,7 @@ private fun AnalysisProgressCard(
                 color = AccentCyan
             )
             Text(
-                text = stage.ifBlank { "Обработка видео на устройстве…" },
+                text = stage.ifBlank { AppStrings.processingOnDevice(lang) },
                 color = TextPrimary,
                 fontSize = 15.sp,
                 textAlign = TextAlign.Center
@@ -526,12 +589,12 @@ private fun AnalysisProgressCard(
                     .clip(RoundedCornerShape(8.dp))
             )
             Text(
-                text = "Всё считается локально на GPU/CPU телефона",
+                text = AppStrings.processingHint(lang),
                 color = TextSecondary,
                 fontSize = 12.sp
             )
             OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(12.dp)) {
-                Text("Отмена", color = TextSecondary)
+                Text(AppStrings.cancelButton(lang), color = TextSecondary)
             }
         }
     }
@@ -542,6 +605,7 @@ private fun ResultDashboard(
     state: MainUiState,
     result: SetAnalysisResult,
     outputFile: File,
+    lang: AppLanguage,
     onToggleOriginal: (Boolean) -> Unit,
     onSeekRep: (Float) -> Unit,
     onSeekHandled: () -> Unit,
@@ -560,28 +624,28 @@ private fun ResultDashboard(
 
     val videoAspect = result.videoWidth.toFloat() / result.videoHeight.coerceAtLeast(1).toFloat()
 
-    // Annotated / Original toggle
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = "${result.detectedLift.titleRu} • ${result.reps.size} повт.",
+            text = "${AppStrings.liftTitle(result.detectedLift, lang)} • ${AppStrings.repsShortCount(result.reps.size, lang)}",
             fontWeight = FontWeight.Bold,
             color = TextPrimary,
-            fontSize = 16.sp
+            fontSize = 15.sp,
+            modifier = Modifier.weight(1f)
         )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             FilterChip(
                 selected = !state.showOriginalVideo,
                 onClick = { onToggleOriginal(false) },
-                label = { Text("Разбор", fontSize = 12.sp) }
+                label = { Text(AppStrings.tabAnalyzed(lang), fontSize = 12.sp) }
             )
             FilterChip(
                 selected = state.showOriginalVideo,
                 onClick = { onToggleOriginal(true) },
-                label = { Text("Оригинал", fontSize = 12.sp) }
+                label = { Text(AppStrings.tabOriginal(lang), fontSize = 12.sp) }
             )
         }
     }
@@ -593,7 +657,6 @@ private fun ResultDashboard(
         onSeekHandled = onSeekHandled
     )
 
-    // Primary Telegram Share CTA
     Button(
         onClick = onShareTelegram,
         colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue, contentColor = Color.White),
@@ -603,10 +666,9 @@ private fun ResultDashboard(
     ) {
         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
         Spacer(Modifier.width(8.dp))
-        Text("Отправить видео и разбор в Telegram", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        Text(AppStrings.sendToTelegramButton(lang), fontWeight = FontWeight.Bold, fontSize = 15.sp)
     }
 
-    // Secondary actions row
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -619,7 +681,7 @@ private fun ResultDashboard(
         ) {
             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(5.dp))
-            Text("Текст", fontSize = 12.sp)
+            Text(AppStrings.btnText(lang), fontSize = 12.sp)
         }
         OutlinedButton(
             onClick = onSaveGallery,
@@ -629,7 +691,7 @@ private fun ResultDashboard(
         ) {
             Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(5.dp))
-            Text("Галерея", fontSize = 12.sp)
+            Text(AppStrings.btnGallery(lang), fontSize = 12.sp)
         }
         OutlinedButton(
             onClick = onShareOther,
@@ -639,11 +701,10 @@ private fun ResultDashboard(
         ) {
             Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(5.dp))
-            Text("Ещё", fontSize = 12.sp)
+            Text(AppStrings.btnMore(lang), fontSize = 12.sp)
         }
     }
 
-    // Verdict summary banner
     val verdictColor = verdictColor(result.overallVerdict)
     Card(
         colors = CardDefaults.cardColors(containerColor = verdictColor.copy(alpha = 0.14f)),
@@ -664,14 +725,14 @@ private fun ResultDashboard(
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(
-                    text = "Общий вердикт: ${result.overallVerdict.titleRu}",
+                    text = AppStrings.overallVerdictLine(result.overallVerdict, lang),
                     color = TextPrimary,
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp
                 )
                 val goodReps = result.reps.count { it.verdict == Verdict.GOOD_LIFT }
                 Text(
-                    text = "Обнаружено повторов: ${result.reps.size} (чистых: $goodReps) • Нажми на повтор, чтобы перемотать видео",
+                    text = AppStrings.repsSummaryHint(result.reps.size, goodReps, lang),
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
@@ -679,16 +740,15 @@ private fun ResultDashboard(
         }
     }
 
-    // Per-rep breakdown cards
     result.reps.forEach { rep ->
         RepBreakdownCard(
             liftType = result.detectedLift,
             rep = rep,
+            lang = lang,
             onClick = { onSeekRep(rep.startTimeSec) }
         )
     }
 
-    // Full Telegram text preview
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         border = BorderStroke(1.dp, SurfaceElevated),
@@ -701,9 +761,9 @@ private fun ResultDashboard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Текст разбора для чата", fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
+                Text(AppStrings.reportPreviewTitle(lang), fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 14.sp)
                 Text(
-                    text = "Копировать",
+                    text = AppStrings.copyLabel(lang),
                     color = AccentCyan,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -730,7 +790,7 @@ private fun ResultDashboard(
         ) {
             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Пересчитать")
+            Text(AppStrings.reanalyzeButton(lang))
         }
         OutlinedButton(
             onClick = onPickAnother,
@@ -739,7 +799,7 @@ private fun ResultDashboard(
         ) {
             Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Новое видео")
+            Text(AppStrings.newVideoButton(lang))
         }
     }
 }
@@ -748,9 +808,14 @@ private fun ResultDashboard(
 private fun RepBreakdownCard(
     liftType: LiftType,
     rep: RepMetrics,
+    lang: AppLanguage,
     onClick: () -> Unit
 ) {
     val vColor = verdictColor(rep.verdict)
+    val secU = AppStrings.unitSec(lang)
+    val cmU = AppStrings.unitCm(lang)
+    val mpsU = AppStrings.unitMps(lang)
+
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         border = BorderStroke(1.dp, vColor.copy(alpha = 0.45f)),
@@ -766,7 +831,7 @@ private fun RepBreakdownCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Повтор #${rep.repNumber}  (${fmt1(rep.startTimeSec)}–${fmt1(rep.endTimeSec)}с)",
+                    text = AppStrings.repCardHeader(rep.repNumber, rep.startTimeSec, rep.endTimeSec, lang),
                     fontWeight = FontWeight.Bold,
                     color = TextPrimary,
                     fontSize = 15.sp
@@ -776,7 +841,7 @@ private fun RepBreakdownCard(
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Text(
-                        text = rep.verdict.titleRu,
+                        text = AppStrings.verdictTitle(rep.verdict, lang),
                         color = vColor,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
@@ -785,7 +850,6 @@ private fun RepBreakdownCard(
                 }
             }
 
-            // Key telemetry chips row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -793,13 +857,13 @@ private fun RepBreakdownCard(
                 when (liftType) {
                     LiftType.SQUAT, LiftType.AUTO -> {
                         MetricTile(
-                            label = "Параллель",
+                            label = AppStrings.tileParallel(lang),
                             value = rep.squatDepthDeg?.let { PowerliftingAnalyzer.formatSignedDeg(it) } ?: "—",
                             accent = vColor,
                             modifier = Modifier.weight(1f)
                         )
                         MetricTile(
-                            label = "Корпус",
+                            label = AppStrings.tileTorso(lang),
                             value = rep.maxTorsoLeanDeg?.let { "${it.toInt()}°" } ?: "—",
                             accent = AccentCyan,
                             modifier = Modifier.weight(1f)
@@ -807,13 +871,13 @@ private fun RepBreakdownCard(
                     }
                     LiftType.BENCH -> {
                         MetricTile(
-                            label = "Пауза",
-                            value = rep.benchPauseSec?.let { "${fmt2(it)}с" } ?: "—",
+                            label = AppStrings.tilePause(lang),
+                            value = rep.benchPauseSec?.let { "${fmt2(it)}$secU" } ?: "—",
                             accent = vColor,
                             modifier = Modifier.weight(1f)
                         )
                         MetricTile(
-                            label = "Локаут",
+                            label = AppStrings.tileLockout(lang),
                             value = rep.lockoutElbowAngleDeg?.let { "${it.toInt()}°" } ?: "—",
                             accent = AccentCyan,
                             modifier = Modifier.weight(1f)
@@ -821,13 +885,13 @@ private fun RepBreakdownCard(
                     }
                     LiftType.DEADLIFT -> {
                         MetricTile(
-                            label = "Спина старт",
+                            label = AppStrings.tileBackStart(lang),
                             value = rep.startBackAngleDeg?.let { "${it.toInt()}°" } ?: "—",
                             accent = AccentOrange,
                             modifier = Modifier.weight(1f)
                         )
                         MetricTile(
-                            label = "Локаут таз",
+                            label = AppStrings.tileHipLockout(lang),
                             value = rep.lockoutHipAngleDeg?.let { "${it.toInt()}°" } ?: "—",
                             accent = vColor,
                             modifier = Modifier.weight(1f)
@@ -835,14 +899,14 @@ private fun RepBreakdownCard(
                     }
                 }
                 MetricTile(
-                    label = "Разброс",
-                    value = "${fmt1(rep.totalHorizontalDriftCm)} см",
+                    label = AppStrings.tileDrift(lang),
+                    value = "${fmt1(rep.totalHorizontalDriftCm)} $cmU",
                     accent = AccentCyan,
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
-                    label = "Скорость",
-                    value = "${fmt2(rep.meanConcentricVelocityMps)} м/с",
+                    label = AppStrings.tileSpeed(lang),
+                    value = "${fmt2(rep.meanConcentricVelocityMps)} $mpsU",
                     accent = AccentOrange,
                     modifier = Modifier.weight(1f)
                 )

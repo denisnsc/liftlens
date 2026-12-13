@@ -12,10 +12,12 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import com.liftlens.app.domain.model.AppLanguage
+import com.liftlens.app.domain.model.AppStrings
 import java.io.File
 
 /**
- * Handles Telegram-first sharing (annotated MP4 + Russian breakdown caption),
+ * Handles Telegram-first sharing (annotated MP4 + localized breakdown caption),
  * generic Android sharing, clipboard copy, and saving to Gallery (Movies/LiftLens).
  */
 object TelegramShareHelper {
@@ -29,18 +31,26 @@ object TelegramShareHelper {
         "org.telegram.plus"
     )
 
-    fun copyReportToClipboard(context: Context, reportText: String, showToast: Boolean = true) {
+    fun copyReportToClipboard(
+        context: Context,
+        reportText: String,
+        lang: AppLanguage = AppLanguage.EN,
+        showToast: Boolean = true
+    ) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("LiftLens разбор", reportText))
+        clipboard.setPrimaryClip(ClipData.newPlainText("LiftLens report", reportText))
         if (showToast) {
-            Toast.makeText(context, "Разбор скопирован в буфер обмена", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, AppStrings.toastCopied(lang), Toast.LENGTH_SHORT).show()
         }
     }
 
-    fun shareToTelegram(context: Context, videoFile: File, reportText: String) {
-        // Also copy report text so if any Telegram client/fork ignores EXTRA_TEXT on video share,
-        // the user can paste the caption in 1 tap.
-        copyReportToClipboard(context, reportText, showToast = false)
+    fun shareToTelegram(
+        context: Context,
+        videoFile: File,
+        reportText: String,
+        lang: AppLanguage = AppLanguage.EN
+    ) {
+        copyReportToClipboard(context, reportText, lang, showToast = false)
 
         val uri = fileUri(context, videoFile)
         val installedTelegram = findInstalledTelegramPackage(context)
@@ -58,23 +68,24 @@ object TelegramShareHelper {
 
         try {
             if (installedTelegram != null) {
-                Toast.makeText(
-                    context,
-                    "Открываем Telegram (текст разбора также скопирован в буфер)",
-                    Toast.LENGTH_SHORT
-                ).show()
+                Toast.makeText(context, AppStrings.toastOpeningTelegram(lang), Toast.LENGTH_SHORT).show()
                 context.startActivity(sendIntent)
             } else {
-                val chooser = Intent.createChooser(sendIntent, "Отправить видео и разбор")
+                val chooser = Intent.createChooser(sendIntent, AppStrings.shareChooserTitle(lang))
                 context.startActivity(chooser)
             }
         } catch (_: Exception) {
-            shareGeneric(context, videoFile, reportText)
+            shareGeneric(context, videoFile, reportText, lang)
         }
     }
 
-    fun shareGeneric(context: Context, videoFile: File, reportText: String) {
-        copyReportToClipboard(context, reportText, showToast = false)
+    fun shareGeneric(
+        context: Context,
+        videoFile: File,
+        reportText: String,
+        lang: AppLanguage = AppLanguage.EN
+    ) {
+        copyReportToClipboard(context, reportText, lang, showToast = false)
         val uri = fileUri(context, videoFile)
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "video/mp4"
@@ -83,10 +94,14 @@ object TelegramShareHelper {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             clipData = ClipData.newUri(context.contentResolver, "LiftLens video", uri)
         }
-        context.startActivity(Intent.createChooser(sendIntent, "Поделиться разбором подхода"))
+        context.startActivity(Intent.createChooser(sendIntent, AppStrings.shareChooserTitle(lang)))
     }
 
-    fun saveVideoToGallery(context: Context, videoFile: File): Boolean {
+    fun saveVideoToGallery(
+        context: Context,
+        videoFile: File,
+        lang: AppLanguage = AppLanguage.EN
+    ): Boolean {
         return try {
             val fileName = "LiftLens_${System.currentTimeMillis()}.mp4"
             val values = ContentValues().apply {
@@ -107,10 +122,10 @@ object TelegramShareHelper {
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
             }
-            Toast.makeText(context, "Сохранено в Галерею (Movies/LiftLens)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, AppStrings.toastSavedGallery(lang), Toast.LENGTH_SHORT).show()
             true
         } catch (e: Exception) {
-            Toast.makeText(context, "Не удалось сохранить: ${e.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, AppStrings.toastSaveFailed(e.message, lang), Toast.LENGTH_LONG).show()
             false
         }
     }

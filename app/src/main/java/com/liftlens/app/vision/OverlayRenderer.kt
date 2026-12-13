@@ -11,6 +11,7 @@ import android.graphics.Typeface
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
 import com.liftlens.app.domain.model.AnalysisConfig
 import com.liftlens.app.domain.model.AnalyzedFrame
+import com.liftlens.app.domain.model.AppStrings
 import com.liftlens.app.domain.model.BodySide
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.MovementPhase
@@ -432,6 +433,7 @@ class OverlayRenderer(
     }
 
     private fun drawHud(canvas: Canvas, frame: AnalyzedFrame) {
+        val lang = config.language
         val margin = 18f * scale
         val topCardHeight = 104f * scale
         val topRect = RectF(margin, margin, width - margin, margin + topCardHeight)
@@ -439,13 +441,9 @@ class OverlayRenderer(
         canvas.drawRoundRect(topRect, 20f * scale, 20f * scale, hudBorderPaint)
 
         // Left side: Exercise + Rep # + Phase
-        val repText = if (frame.repNumber != null) {
-            "Повтор ${frame.repNumber}/${result.reps.size} • ${frame.phase.labelRu}"
-        } else {
-            "Повторов: ${result.reps.size} • ${frame.phase.labelRu}"
-        }
+        val repText = AppStrings.hudRepLine(frame.repNumber, result.reps.size, frame.phase, lang)
         canvas.drawText(
-            result.detectedLift.shortRu.uppercase(Locale.getDefault()),
+            AppStrings.liftShort(result.detectedLift, lang).uppercase(Locale.getDefault()),
             topRect.left + 20f * scale,
             topRect.top + 38f * scale,
             titleTextPaint
@@ -460,17 +458,13 @@ class OverlayRenderer(
         // Right side: Live verdict pill or velocity readout
         val verdict = frame.instantVerdict
         if (verdict != null) {
-            val label = when (verdict) {
-                Verdict.GOOD_LIFT -> "ЗАЧЁТ"
-                Verdict.BORDERLINE -> "НА ГРАНИ"
-                Verdict.NO_LIFT -> "НЕЗАЧЁТ"
-            }
+            val label = AppStrings.verdictHudBadge(verdict, lang)
             val bg = when (verdict) {
                 Verdict.GOOD_LIFT -> Color.rgb(22, 163, 74)
                 Verdict.BORDERLINE -> Color.rgb(202, 138, 4)
                 Verdict.NO_LIFT -> Color.rgb(220, 38, 38)
             }
-            val bw = 152f * scale
+            val bw = 162f * scale
             val bh = 44f * scale
             val bx = topRect.right - bw - 18f * scale
             val by = topRect.top + (topCardHeight - bh) * 0.5f
@@ -479,7 +473,7 @@ class OverlayRenderer(
             canvas.drawRoundRect(bRect, 14f * scale, 14f * scale, badgeFillPaint)
             canvas.drawText(label, bRect.centerX(), bRect.centerY() + calloutTextPaint.textSize * 0.34f, calloutTextPaint)
         } else {
-            val velStr = String.format(Locale.US, "%.2f м/с", abs(frame.velocityMps))
+            val velStr = String.format(Locale.US, "%.2f %s", abs(frame.velocityMps), AppStrings.unitMps(lang))
             val velW = metricValuePaint.measureText(velStr)
             canvas.drawText(
                 velStr,
@@ -487,7 +481,7 @@ class OverlayRenderer(
                 topRect.top + 48f * scale,
                 metricValuePaint
             )
-            val driftStr = String.format(Locale.US, "Смещение: %+.1f см", frame.barDriftCm)
+            val driftStr = AppStrings.hudDriftLine(frame.barDriftCm, lang)
             val driftW = subtitleTextPaint.measureText(driftStr)
             canvas.drawText(
                 driftStr,
@@ -508,19 +502,19 @@ class OverlayRenderer(
                 val d = frame.primaryAngleDeg?.let { PowerliftingAnalyzer.formatSignedDeg(it) } ?: "—"
                 val t = frame.secondaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
                 val k = frame.kneeAngleDeg?.let { "${it.toInt()}°" } ?: "—"
-                "Параллель: $d   |   Корпус: $t   |   Колено: $k"
+                AppStrings.hudBottomSquat(d, t, k, lang)
             }
             LiftType.BENCH -> {
                 val e = frame.primaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
                 val f = frame.secondaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
-                val v = String.format(Locale.US, "%.2f м/с", abs(frame.velocityMps))
-                "Локоть: $e   |   Предплечье: $f   |   V: $v"
+                val v = String.format(Locale.US, "%.2f %s", abs(frame.velocityMps), AppStrings.unitMps(lang))
+                AppStrings.hudBottomBench(e, f, v, lang)
             }
             LiftType.DEADLIFT -> {
                 val b = frame.primaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
                 val h = frame.secondaryAngleDeg?.let { "${it.toInt()}°" } ?: "—"
                 val k = frame.kneeAngleDeg?.let { "${it.toInt()}°" } ?: "—"
-                "Спина: $b   |   Таз: $h   |   Колено: $k"
+                AppStrings.hudBottomDeadlift(b, h, k, lang)
             }
         }
 

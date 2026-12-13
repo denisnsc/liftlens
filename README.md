@@ -12,6 +12,7 @@ Share a **Squat**, **Bench Press**, or **Deadlift** video (single or multi-rep) 
 
 ## Features
 
+- **Multi-Language Support (`EN` / `DE` / `RU`)** — English by default, with an instant in-app switcher translating the UI, video HUD overlay, and Telegram technique breakdown.
 - **100% Offline On-Device ML** — bundled 33-point **ML Kit Pose Detection Accurate** (BlazePose) + local barbell sleeve contrast refiner. Zero internet required.
 - **Two-Way Telegram Workflow**
   - **Telegram → LiftLens**: tap **Share → LiftLens** on any video inside a Telegram chat.

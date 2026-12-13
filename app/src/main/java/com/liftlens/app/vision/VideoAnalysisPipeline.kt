@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import com.liftlens.app.domain.biomechanics.PowerliftingAnalyzer
 import com.liftlens.app.domain.model.AnalysisConfig
+import com.liftlens.app.domain.model.AppStrings
+import com.liftlens.app.domain.model.RawFrameData
 import com.liftlens.app.domain.model.SetAnalysisResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,7 +18,9 @@ data class AnalysisProgress(
 
 data class PipelineOutput(
     val analysis: SetAnalysisResult,
-    val outputVideoFile: File
+    val outputVideoFile: File,
+    val rawFrames: List<RawFrameData>,
+    val metadata: VideoMetadata
 )
 
 /**
@@ -33,21 +37,27 @@ object VideoAnalysisPipeline {
         config: AnalysisConfig,
         onProgress: (AnalysisProgress) -> Unit
     ): PipelineOutput = withContext(Dispatchers.Default) {
-        onProgress(AnalysisProgress("Читаем метаданные видео…", 0.02f))
+        val lang = config.language
+        onProgress(AnalysisProgress(AppStrings.stageReadingMetadata(lang), 0.02f))
         val metadata = PoseFrameExtractor.readMetadata(context, inputUri)
 
-        onProgress(AnalysisProgress("Распознаём скелет и штангу (офлайн)…", 0.05f))
+        onProgress(AnalysisProgress(AppStrings.stageDetectingPose(lang), 0.05f))
         val rawFrames = PoseFrameExtractor.extractPoses(
             context = context,
             uri = inputUri,
             metadata = metadata,
             selectedLift = config.selectedLift,
             onProgress = { p ->
-                onProgress(AnalysisProgress("Анализ позы и траектории (${(p * 100).toInt()}%)…", 0.05f + p * 0.50f))
+                onProgress(
+                    AnalysisProgress(
+                        AppStrings.stageAnalyzingPosePct((p * 100).toInt(), lang),
+                        0.05f + p * 0.50f
+                    )
+                )
             }
         )
 
-        onProgress(AnalysisProgress("Считаем повторы, углы и темп…", 0.58f))
+        onProgress(AnalysisProgress(AppStrings.stageComputingMetrics(lang), 0.58f))
         val analysis = PowerliftingAnalyzer.analyze(
             rawFrames = rawFrames,
             videoWidth = metadata.uprightWidth,
@@ -56,11 +66,10 @@ object VideoAnalysisPipeline {
         )
 
         val outDir = File(context.cacheDir, "analyzed").apply { mkdirs() }
-        // Keep cache tidy by removing older temporary renders
         outDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach { it.delete() }
         val outFile = File(outDir, "liftlens_${analysis.detectedLift.name.lowercase()}_${System.currentTimeMillis()}.mp4")
 
-        onProgress(AnalysisProgress("Рендерим видео с траекторией и HUD…", 0.62f))
+        onProgress(AnalysisProgress(AppStrings.stageRenderingOverlay(lang), 0.62f))
         GlVideoTranscoder.renderAnnotatedVideo(
             context = context,
             inputUri = inputUri,
@@ -69,11 +78,21 @@ object VideoAnalysisPipeline {
             config = config,
             outputFile = outFile,
             onProgress = { p ->
-                onProgress(AnalysisProgress("Кодируем MP4 для Telegram (${(p * 100).toInt()}%)…", 0.62f + p * 0.38f))
+                onProgress(
+                    AnalysisProgress(
+                        AppStrings.stageEncodingPct((p * 100).toInt(), lang),
+                        0.62f + p * 0.38f
+                    )
+                )
             }
         )
 
-        onProgress(AnalysisProgress("Готово!", 1f))
-        PipelineOutput(analysis = analysis, outputVideoFile = outFile)
+        onProgress(AnalysisProgress(AppStrings.stageDone(lang), 1f))
+        PipelineOutput(
+            analysis = analysis,
+            outputVideoFile = outFile,
+            rawFrames = rawFrames,
+            metadata = metadata
+        )
     }
 }

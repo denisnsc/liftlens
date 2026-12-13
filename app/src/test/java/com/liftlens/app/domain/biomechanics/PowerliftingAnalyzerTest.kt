@@ -1,6 +1,7 @@
 package com.liftlens.app.domain.biomechanics
 
 import com.liftlens.app.domain.model.AnalysisConfig
+import com.liftlens.app.domain.model.AppLanguage
 import com.liftlens.app.domain.model.LiftType
 import com.liftlens.app.domain.model.Point2D
 import com.liftlens.app.domain.model.PoseLandmarks
@@ -105,10 +106,32 @@ class PowerliftingAnalyzerTest {
         assertEquals(Verdict.GOOD_LIFT, rep3.verdict)
 
         assertEquals(Verdict.NO_LIFT, result.overallVerdict)
-        assertTrue(result.reportText.contains("Повтор 1"))
-        assertTrue(result.reportText.contains("Повтор 2"))
-        assertTrue(result.reportText.contains("Повтор 3"))
-        assertTrue(result.reportText.contains("Недосед"))
+        // Default language is EN
+        assertTrue(result.reportText.contains("Rep 1"))
+        assertTrue(result.reportText.contains("Rep 2"))
+        assertTrue(result.reportText.contains("Rep 3"))
+        assertTrue(result.reportText.contains("High squat"))
+
+        // Verify DE localization
+        val resultDe = PowerliftingAnalyzer.analyze(
+            rawFrames = frames,
+            videoWidth = width,
+            videoHeight = height,
+            config = AnalysisConfig(selectedLift = LiftType.AUTO, language = AppLanguage.DE, strictIpfJudgeMode = true)
+        )
+        assertTrue(resultDe.reportText.contains("Kniebeuge"))
+        assertTrue(resultDe.reportText.contains("Wdh. 1"))
+        assertTrue(resultDe.reportText.contains("Zu hoch"))
+
+        // Verify RU localization
+        val resultRu = PowerliftingAnalyzer.analyze(
+            rawFrames = frames,
+            videoWidth = width,
+            videoHeight = height,
+            config = AnalysisConfig(selectedLift = LiftType.AUTO, language = AppLanguage.RU, strictIpfJudgeMode = true)
+        )
+        assertTrue(resultRu.reportText.contains("Повтор 1"))
+        assertTrue(resultRu.reportText.contains("Недосед"))
     }
 
     @Test
